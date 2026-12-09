@@ -2,6 +2,7 @@ using System;
 using System.Runtime.InteropServices;
 using SwiftlyS2.Shared;
 using SwiftlyS2.Shared.Memory;
+using SwiftlyS2.Shared.Services;
 
 namespace AegisAC.Utilities.AntiWallHack;
 
@@ -26,12 +27,50 @@ internal sealed unsafe class TransmitHook : IDisposable
 	private static int _fullUpdateOffset = 0x244;
 	public const int MaxEntityCount = 16384;
 
+	/// <summary>
+	/// GameData keys for the CheckTransmit vtable index, newest first.
+	/// SwiftlyS2 renamed the key from "ISource2GameEntities::CheckTransmit" to
+	/// "CSource2GameEntities::CheckTransmit" in v1.5.3 (same index: windows 12, linux 13).
+	/// The old key is kept so older SwiftlyS2 builds keep working.
+	/// </summary>
+	internal static readonly string[] CheckTransmitOffsetKeys =
+	[
+		"CSource2GameEntities::CheckTransmit",
+		"ISource2GameEntities::CheckTransmit"
+	];
+
 	private readonly IUnmanagedFunction<CheckTransmitDelegate>? _function;
 	private readonly Guid _hookGuid;
 	private bool _disposed;
 
 	public bool IsHooked => _function != null;
 
+	/// <summary>
+	/// Why the hook could not be installed, or null when it was installed.
+	/// </summary>
+	public Exception? InitializationError { get; }
+
+	/// <summary>
+	/// Returns the first CheckTransmit vtable index found in GameData, trying every known key.
+	/// </summary>
+	internal static bool TryResolveCheckTransmitIndex(IGameDataService gameData, out int index, out string? key)
+	{
+		foreach (string candidate in CheckTransmitOffsetKeys)
+		{
+			if (gameData.TryGetOffset(candidate, out nint value) && value > 0 && value < 4096)
+			{
+				index = (int)value;
+				key = candidate;
+				return true;
+			}
+		}
+
+		index = 0;
+		key = null;
+		return false;
+	}
+
+	/// <param name="onFailure">Called when the hook throws while running. Errors while installing go to <see cref="InitializationError"/>.</param>
 	public TransmitHook(ISwiftlyCore core, Action<nint, int> onPostTransmit, Action<Exception> onFailure)
 	{
 		try
@@ -68,10 +107,9 @@ internal sealed unsafe class TransmitHook : IDisposable
 				throw new InvalidOperationException("CSource2GameEntities vtable address unavailable.");
 			}
 
-			int offset = core.GameData.GetOffset("ISource2GameEntities::CheckTransmit");
-			if (offset <= 0)
+			if (!TryResolveCheckTransmitIndex(core.GameData, out int offset, out _))
 			{
-				throw new InvalidOperationException("ISource2GameEntities::CheckTransmit offset unavailable in GameData.");
+				throw new InvalidOperationException($"CheckTransmit offset unavailable in GameData (tried: {string.Join(", ", CheckTransmitOffsetKeys)}).");
 			}
 
 			_function = core.Memory.GetUnmanagedFunctionByVTable<CheckTransmitDelegate>(table, offset);
@@ -91,7 +129,7 @@ internal sealed unsafe class TransmitHook : IDisposable
 		catch (Exception ex)
 		{
 			_function = null;
-			onFailure(ex);
+			InitializationError = ex;
 		}
 	}
 
