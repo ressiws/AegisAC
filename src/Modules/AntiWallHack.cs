@@ -50,24 +50,31 @@ internal sealed class AntiWallHackDetector : IDisposable
 
 		if (_config.Enabled)
 		{
-			try
+			InstallHook("installed successfully");
+		}
+	}
+
+	private void InstallHook(string successContext)
+	{
+		try
+		{
+			ConfigureTransmitCVar();
+			_hook = new TransmitHook(_core, OnPostTransmit, OnHookFailure);
+			if (_hook.IsHooked)
 			{
-				ConfigureTransmitCVar();
-				_hook = new TransmitHook(core, OnPostTransmit, OnHookFailure);
-				if (_hook.IsHooked)
-				{
-					_core.Logger.LogInformation("[AegisAC-AWH] AntiWallHack network occlusion hook installed successfully (ShadowMode={ShadowMode}).", _config.ShadowMode);
-				}
-				else
-				{
-					_core.Logger.LogWarning("[AegisAC-AWH] AntiWallHack hook could not be initialized (unmanaged function not found).");
-				}
+				// A fresh hook starts healthy; a fault from an earlier hook must not keep it paused.
+				_faulted = false;
+				_core.Logger.LogInformation("[AegisAC-AWH] AntiWallHack network occlusion hook {Context} (ShadowMode={ShadowMode}).", successContext, _config.ShadowMode);
 			}
-			catch (Exception ex)
+			else
 			{
-				_core.Logger.LogWarning(ex, "[AegisAC-AWH] AntiWallHack initialization failed; network occlusion disabled.");
-				_hook = null;
+				_core.Logger.LogWarning("[AegisAC-AWH] AntiWallHack hook could not be initialized; network occlusion disabled. Reason: {Reason}", _hook.InitializationError?.Message ?? "unknown");
 			}
+		}
+		catch (Exception ex)
+		{
+			_core.Logger.LogWarning(ex, "[AegisAC-AWH] AntiWallHack initialization failed; network occlusion disabled.");
+			_hook = null;
 		}
 	}
 
@@ -87,19 +94,7 @@ internal sealed class AntiWallHackDetector : IDisposable
 		}
 		else if (_config.Enabled && !wasEnabled && _hook == null)
 		{
-			try
-			{
-				ConfigureTransmitCVar();
-				_hook = new TransmitHook(_core, OnPostTransmit, OnHookFailure);
-				if (_hook.IsHooked)
-				{
-					_core.Logger.LogInformation("[AegisAC-AWH] AntiWallHack hook installed upon reload (ShadowMode={ShadowMode}).", _config.ShadowMode);
-				}
-			}
-			catch (Exception ex)
-			{
-				_core.Logger.LogWarning(ex, "[AegisAC-AWH] AntiWallHack initialization failed on reload.");
-			}
+			InstallHook("installed upon reload");
 		}
 	}
 

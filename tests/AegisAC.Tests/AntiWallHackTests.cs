@@ -1,6 +1,9 @@
 using System;
 using System.Numerics;
+using System.Collections.Generic;
+using System.Reflection;
 using System.Runtime.InteropServices;
+using SwiftlyS2.Shared.Services;
 using AegisAC.Modules;
 using AegisAC.Utilities;
 using AegisAC.Utilities.AntiWallHack;
@@ -93,6 +96,53 @@ public class AntiWallHackTests
 		Assert.False(TransmitHook.WithholdEntity(primary, suppressed, TransmitHook.MaxEntityCount + 100));
 		Assert.False(TransmitHook.WithholdEntity(null, suppressed, 10));
 		Assert.False(TransmitHook.WithholdEntity(primary, null, 10));
+	}
+
+	private static IGameDataService FakeGameData(Dictionary<string, nint> offsets)
+	{
+		var proxy = DispatchProxy.Create<IGameDataService, InterfaceProxy<IGameDataService>>();
+		((InterfaceProxy<IGameDataService>)(object)proxy).Handler = (method, args) =>
+		{
+			if (method.Name == nameof(IGameDataService.TryGetOffset))
+			{
+				bool found = offsets.TryGetValue((string)args![0]!, out nint value);
+				args[1] = found ? value : nint.Zero;
+				return found;
+			}
+			return InterfaceProxy<IGameDataService>.GetDefaultValue(method.ReturnType);
+		};
+		return proxy;
+	}
+
+	[Fact]
+	public void TransmitHook_ResolveIndex_UsesCurrentSwiftlyKey()
+	{
+		// SwiftlyS2 >= 1.5.3 ships only the CSource2GameEntities key
+		var gameData = FakeGameData(new() { ["CSource2GameEntities::CheckTransmit"] = 13 });
+
+		Assert.True(TransmitHook.TryResolveCheckTransmitIndex(gameData, out int index, out string? key));
+		Assert.Equal(13, index);
+		Assert.Equal("CSource2GameEntities::CheckTransmit", key);
+	}
+
+	[Fact]
+	public void TransmitHook_ResolveIndex_FallsBackToLegacyKey()
+	{
+		// SwiftlyS2 <= 1.5.2 ships only the ISource2GameEntities key
+		var gameData = FakeGameData(new() { ["ISource2GameEntities::CheckTransmit"] = 12 });
+
+		Assert.True(TransmitHook.TryResolveCheckTransmitIndex(gameData, out int index, out string? key));
+		Assert.Equal(12, index);
+		Assert.Equal("ISource2GameEntities::CheckTransmit", key);
+	}
+
+	[Fact]
+	public void TransmitHook_ResolveIndex_RejectsMissingOrInvalidOffsets()
+	{
+		Assert.False(TransmitHook.TryResolveCheckTransmitIndex(FakeGameData(new()), out _, out _));
+		Assert.False(TransmitHook.TryResolveCheckTransmitIndex(
+			FakeGameData(new() { ["CSource2GameEntities::CheckTransmit"] = 0, ["ISource2GameEntities::CheckTransmit"] = -1 }),
+			out _, out _));
 	}
 
 	[Fact]
