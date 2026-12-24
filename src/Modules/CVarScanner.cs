@@ -1,7 +1,6 @@
 using System;
 using System.Globalization;
-using System.Text;
-using Microsoft.Extensions.Logging;
+using System.Collections.Generic;
 using SwiftlyS2.Shared;
 using SwiftlyS2.Shared.Players;
 using AegisAC.Configuration;
@@ -10,7 +9,7 @@ namespace AegisAC.Modules;
 
 /// <summary>
 /// Dedicated Server-Side Client ConVar Scanner and Integrity Detector.
-/// - Queries client console variables via IPlayer.GetClientConvarValue
+/// - Asks the client for its console variables (ConVar.QueryClient)
 /// - Verifies that clients do not tamper with protected visual, rendering, or timescale settings
 ///   (e.g., r_drawothermodels 2 for wireframe wallhack, mat_wireframe, host_timescale speedhacks, sv_cheats)
 /// - Automatically bypasses cheat-flagged convars when server has sv_cheats 1 active
@@ -22,7 +21,6 @@ internal sealed class CVarScannerDetector
 	public const int MaxPlayers = 64;
 
 	private readonly ISwiftlyCore? _core;
-	private readonly ILogger? _logger;
 	private CVarScannerConfig _config;
 	private readonly Action<IPlayer?, string, string, PunishmentType>? _onViolation;
 	private readonly Func<bool>? _isSvCheatsActive;
@@ -34,13 +32,11 @@ internal sealed class CVarScannerDetector
 
 	public CVarScannerDetector(
 		ISwiftlyCore? core,
-		ILogger? logger,
 		CVarScannerConfig config,
 		Action<IPlayer?, string, string, PunishmentType>? onViolation = null,
 		Func<bool>? isSvCheatsActive = null)
 	{
 		_core = core;
-		_logger = logger;
 		_config = config;
 		_onViolation = onViolation;
 		_isSvCheatsActive = isSvCheatsActive;
@@ -68,27 +64,15 @@ internal sealed class CVarScannerDetector
 	public string Stats() =>
 		$"enabled={_config.Enabled} scans={StatScansCompleted} detections={StatDetections} interval={_config.ScanIntervalSeconds:F0}s";
 
-	internal bool IsSvCheatsActive()
-	{
-		if (_isSvCheatsActive != null)
-			return _isSvCheatsActive();
+	internal bool IsSvCheatsActive() => _isSvCheatsActive?.Invoke() == true;
 
-		if (_core != null)
-		{
-			try
-			{
-				if (_core.ConVar.Find<bool>("sv_cheats")?.Value == true)
-					return true;
-			}
-			catch { }
-		}
-
-		return false;
-	}
+	// Every cvar the checks read. IPlayer.GetClientConvarValue only returns userinfo values (m_yaw, sensitivity),
+	// so these came back empty and the scanner never fired: they have to be asked from the client.
+	private static readonly string[] QueriedCvars =
+		["r_drawothermodels", "mat_wireframe", "sv_cheats", "host_timescale", "fog_enable", "cl_lagcompensation", "cl_predict"];
 
 	/// <summary>
-	/// Staggered background scan (at most 1 player per server frame)
-	/// querying client convars via SwiftlyS2's IPlayer.GetClientConvarValue.
+	/// Staggered background scan (at most 1 player per server frame).
 	/// </summary>
 	public void OnGameFrame()
 	{
@@ -97,40 +81,37 @@ internal sealed class CVarScannerDetector
 			return;
 		}
 
-		DateTime now = DateTime.UtcNow;
-		double initialDelay = Math.Max(1.0, _config.InitialScanDelaySeconds);
-		double interval = Math.Max(10.0, _config.ScanIntervalSeconds);
-
-		for (int slot = 0; slot < MaxPlayers; slot++)
+		var player = Utils.NextDueForScan(_core, _nextScanTimes, Math.Max(1.0, _config.InitialScanDelaySeconds), Math.Max(10.0, _config.ScanIntervalSeconds));
+		if (player != null)
 		{
-			var player = _core.PlayerManager.GetPlayer(slot);
-			if (player == null || !AimbotDetector.IsEligibleHuman(player))
-			{
-				continue;
-			}
+			QueryAndScan(player);
+		}
+	}
 
-			if (_nextScanTimes[slot] == DateTime.MinValue)
+	private void QueryAndScan(IPlayer player)
+	{
+		int slot = player.PlayerID;
+		var session = player.SessionId;
+		var answers = new Dictionary<string, string?>(QueriedCvars.Length);
+		foreach (string name in QueriedCvars)
+		{
+			// The callback lives until the client answers, so keep it small and re-check the player inside.
+			_core!.ConVar.QueryClient(slot, name, value =>
 			{
-				_nextScanTimes[slot] = now.AddSeconds(initialDelay);
-				continue;
-			}
+				answers[name] = value;
+				if (answers.Count < QueriedCvars.Length)
+					return;
 
-			if (now < _nextScanTimes[slot])
-			{
-				continue;
-			}
-
-			_nextScanTimes[slot] = now.AddSeconds(interval);
-			string playerName = player.Controller?.PlayerName ?? $"Player#{slot}";
-			ScanPlayerCVars(slot, player, playerName, cvar => player.GetClientConvarValue(cvar));
-			break; // Scan at most 1 player per frame (zero tick-time spike)
+				var current = _core.PlayerManager.GetPlayer(slot);
+				if (current is { IsValid: true } && current.SessionId == session)
+					ScanPlayerCVars(slot, current, cvar => answers.GetValueOrDefault(cvar));
+			});
 		}
 	}
 
 	internal bool ScanPlayerCVars(
 		int slot,
 		IPlayer? player,
-		string playerName,
 		Func<string, string?> getClientCvar)
 	{
 		if (!_config.Enabled || slot < 0 || slot > MaxPlayers)
@@ -140,105 +121,37 @@ internal sealed class CVarScannerDetector
 
 		StatScansCompleted++;
 		bool serverCheats = IsSvCheatsActive();
-		var violations = new StringBuilder();
+		(bool Enabled, string Cvar, Func<string, bool> IsViolation, string Reason)[] checks =
+		[
+			// Classic wireframe wallhack (value 2). Normal is 1 (or 0).
+			(_config.CheckDrawOtherModels && !serverCheats, "r_drawothermodels", v => v == "2", "expected != 2 (wireframe wallhack)"),
+			(_config.CheckMatWireframe && !serverCheats, "mat_wireframe", v => v != "0" && v != "0.0", "expected 0 (geometry wireframe)"),
+			// Client reporting sv_cheats 1 while server is 0.
+			(_config.CheckSvCheats && !serverCheats, "sv_cheats", v => !IsOff(v), "expected 0 on secure server"),
+			(_config.CheckHostTimescale && !serverCheats, "host_timescale",
+				v => float.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out float t) && MathF.Abs(t - 1.0f) > 0.05f,
+				"expected 1.0 (timescale speedhack)"),
+			(_config.CheckFogEnable && !serverCheats, "fog_enable", IsOff, "expected 1 (no-fog exploit)"),
+			(_config.CheckPredictionAndLagComp, "cl_lagcompensation", IsOff, "expected 1 (disabled lag compensation)"),
+			(_config.CheckPredictionAndLagComp, "cl_predict", IsOff, "expected 1 (disabled client prediction)"),
+		];
 
-		// 1. r_drawothermodels: classic wireframe wallhack (value 2). Normal is 1 (or 0).
-		if (_config.CheckDrawOtherModels && !serverCheats)
+		var violations = new List<string>();
+		foreach (var check in checks)
 		{
-			string? val = getClientCvar("r_drawothermodels");
-			if (!string.IsNullOrWhiteSpace(val))
-			{
-				string trimmed = val.Trim();
-				if (trimmed == "2")
-				{
-					AppendViolation(violations, "r_drawothermodels", trimmed, "expected != 2 (wireframe wallhack)");
-				}
-			}
+			if (!check.Enabled)
+				continue;
+
+			string? val = getClientCvar(check.Cvar);
+			if (string.IsNullOrWhiteSpace(val))
+				continue;
+
+			string trimmed = val.Trim();
+			if (check.IsViolation(trimmed))
+				violations.Add($"{check.Cvar}=\"{trimmed}\" ({check.Reason})");
 		}
 
-		// 2. mat_wireframe: full geometry wireframe (values != 0).
-		if (_config.CheckMatWireframe && !serverCheats)
-		{
-			string? val = getClientCvar("mat_wireframe");
-			if (!string.IsNullOrWhiteSpace(val))
-			{
-				string trimmed = val.Trim();
-				if (trimmed != "0" && trimmed != "0.0")
-				{
-					AppendViolation(violations, "mat_wireframe", trimmed, "expected 0 (geometry wireframe)");
-				}
-			}
-		}
-
-		// 3. sv_cheats on client: client reporting 1 while server is 0
-		if (_config.CheckSvCheats && !serverCheats)
-		{
-			string? val = getClientCvar("sv_cheats");
-			if (!string.IsNullOrWhiteSpace(val))
-			{
-				string trimmed = val.Trim();
-				if (trimmed != "0" && trimmed != "0.0" && trimmed.ToLowerInvariant() != "false")
-				{
-					AppendViolation(violations, "sv_cheats", trimmed, "expected 0 on secure server");
-				}
-			}
-		}
-
-		// 4. host_timescale: speedhack / slow-motion tampering. Must be ~1.0.
-		if (_config.CheckHostTimescale && !serverCheats)
-		{
-			string? val = getClientCvar("host_timescale");
-			if (!string.IsNullOrWhiteSpace(val))
-			{
-				if (float.TryParse(val.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out float timescale))
-				{
-					if (MathF.Abs(timescale - 1.0f) > 0.05f)
-					{
-						AppendViolation(violations, "host_timescale", val.Trim(), "expected 1.0 (timescale speedhack)");
-					}
-				}
-			}
-		}
-
-		// 5. fog_enable: disabling fog (value 0). Default is 1.
-		if (_config.CheckFogEnable && !serverCheats)
-		{
-			string? val = getClientCvar("fog_enable");
-			if (!string.IsNullOrWhiteSpace(val))
-			{
-				string trimmed = val.Trim();
-				if (trimmed == "0" || trimmed == "0.0" || trimmed.ToLowerInvariant() == "false")
-				{
-					AppendViolation(violations, "fog_enable", trimmed, "expected 1 (no-fog exploit)");
-				}
-			}
-		}
-
-		// 6. cl_lagcompensation and cl_predict: must be enabled (1)
-		if (_config.CheckPredictionAndLagComp)
-		{
-			string? lagComp = getClientCvar("cl_lagcompensation");
-			if (!string.IsNullOrWhiteSpace(lagComp))
-			{
-				string trimmed = lagComp.Trim();
-				if (trimmed == "0" || trimmed == "0.0" || trimmed.ToLowerInvariant() == "false")
-				{
-					AppendViolation(violations, "cl_lagcompensation", trimmed, "expected 1 (disabled lag compensation)");
-				}
-			}
-
-			string? predict = getClientCvar("cl_predict");
-			if (!string.IsNullOrWhiteSpace(predict))
-			{
-				string trimmed = predict.Trim();
-				if (trimmed == "0" || trimmed == "0.0" || trimmed.ToLowerInvariant() == "false")
-				{
-					AppendViolation(violations, "cl_predict", trimmed, "expected 1 (disabled client prediction)");
-				}
-			}
-		}
-
-		if (violations.Length == 0)
+		if (violations.Count == 0)
 		{
 			return false;
 		}
@@ -250,18 +163,10 @@ internal sealed class CVarScannerDetector
 
 		_flaggedThisSession[slot] = true;
 		StatDetections++;
-		string details = $"Forbidden Client CVar: {violations}";
-		_logger?.LogWarning("[AegisAC] [CVarScanner] {Name} {Details}", playerName, details);
+		string details = $"Forbidden Client CVar: {string.Join("; ", violations)}";
 		_onViolation?.Invoke(player, "Forbidden CVar", details, _config.Punishment);
 		return true;
 	}
 
-	private static void AppendViolation(StringBuilder sb, string cvar, string actual, string reason)
-	{
-		if (sb.Length > 0)
-		{
-			sb.Append("; ");
-		}
-		sb.Append($"{cvar}=\"{actual}\" ({reason})");
-	}
+	private static bool IsOff(string v) => v == "0" || v == "0.0" || v.ToLowerInvariant() == "false";
 }

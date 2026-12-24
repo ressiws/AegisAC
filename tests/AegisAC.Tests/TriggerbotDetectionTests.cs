@@ -74,11 +74,6 @@ public class TriggerbotDetectionTests
             Detector.RecordCommand(attacker, cmdNum, tick, angles, isFreshAttack, attackHeld, isBatchBurst: false, nowOverride: nowOverride);
             Detector.OnSetupMove(attacker, cmdNum, tick);
 
-            if (isFreshAttack || attackHeld)
-            {
-                Detector.OnWeaponFire(attacker, weapon, tick);
-            }
-
             if (hurtVictim != null)
             {
                 Detector.OnPlayerHurt(attacker, hurtVictim, weapon, 35, cmdNum);

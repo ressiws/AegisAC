@@ -104,29 +104,6 @@ internal sealed class TriggerPlayerState
 	{
 		Array.Fill(LastContactTick, -1);
 	}
-
-	public void Reset()
-	{
-		LastCommandNumber = -1;
-		ActiveTarget = -1;
-		ContactStartCommand = -1;
-		ActiveMode = TriggerContactMode.TargetDriven;
-		AcquisitionSpeedDegPerTick = 0.0f;
-		ContactAccumulatedSpeed = 0.0f;
-		ContactTickCount = 0;
-		LastAnglesValid = false;
-		WasAttacking = false;
-		AngleHoldingTicks = 0;
-		LastFreshAttackCommand = -1;
-		LastAnomalyAnnounce = DateTime.MinValue;
-		EvidenceScore = 0.0f;
-		SyntheticAnomalyTimes.Clear();
-		Array.Fill(LastContactTick, -1);
-		Commands.Clear();
-		Pending.Clear();
-		Incidents.Clear();
-		ReactionHistory.Clear();
-	}
 }
 
 internal sealed class TriggerbotDetector
@@ -142,13 +119,6 @@ internal sealed class TriggerbotDetector
 	private static readonly TimeSpan EvidenceWindow = TimeSpan.FromMinutes(5);
 	private static readonly TimeSpan SyntheticWindow = TimeSpan.FromSeconds(60);
 	private static readonly TimeSpan SmokeLifetime = TimeSpan.FromMilliseconds(22500);
-
-	private static readonly HashSet<string> BallisticWeapons = new(StringComparer.OrdinalIgnoreCase)
-	{
-		"ak47","aug","awp","bizon","cz75a","deagle","elite","famas","fiveseven","g3sg1","galilar","glock",
-		"hkp2000","m249","m4a1","m4a1_silencer","mac10","mag7","mp5sd","mp7","mp9","negev","nova","p250",
-		"p90","sawedoff","scar20","sg556","ssg08","tec9","ump45","usp_silencer","xm1014"
-	};
 
 	private TriggerbotConfig _config;
 	private readonly ITraceManager? _traceManager;
@@ -202,22 +172,17 @@ internal sealed class TriggerbotDetector
 	{
 		_persistentState.Clear();
 		for (int i = 0; i < _players.Length; i++)
-			_players[i].Reset();
+			_players[i] = new TriggerPlayerState();
 
 		_smokes.Clear();
 		// Only apply initial smoke lockout when native trace is active on a live map load
 		_smokeStateUnknownUntil = DateTime.MinValue;
 	}
 
-	public void OnMapReloadWithUncertainSmokes()
-	{
-		_smokeStateUnknownUntil = DateTime.UtcNow + SmokeLifetime;
-	}
-
 	public void OnClientDisconnect(int playerId)
 	{
 		if (playerId >= 0 && playerId < _players.Length)
-			_players[playerId].Reset();
+			_players[playerId] = new TriggerPlayerState();
 	}
 
 	public void OnSmokeDetonate(Vector center)
@@ -234,9 +199,8 @@ internal sealed class TriggerbotDetector
 
 	/// <summary>
 	/// Zero-allocation query checking if a line segment [start, end] passes through any active smoke volume.
-	/// Shared across Triggerbot, Aimlock, and SilentAim.
 	/// </summary>
-	public bool IsSmokeOccluded(in Vector start, in Vector end)
+	private bool IsSmokeOccluded(in Vector start, in Vector end)
 	{
 		DateTime now = DateTime.UtcNow;
 		if (now < _smokeStateUnknownUntil)
@@ -496,26 +460,7 @@ internal sealed class TriggerbotDetector
 			st.LastContactTick[targetIndex] = currentTick;
 		}
 
-		// Prune expired smokes without closure allocation
-		var now = DateTime.UtcNow;
-		for (int si = _smokes.Count - 1; si >= 0; si--)
-		{
-			if (_smokes[si].Expires <= now)
-				_smokes.RemoveAt(si);
-		}
-
-		bool smokeOccluded = now < _smokeStateUnknownUntil;
-		if (!smokeOccluded && targetIndex >= 0)
-		{
-			for (int si = 0; si < _smokes.Count; si++)
-			{
-				if (SegmentTouchesSmokeBounds(eye, hitPoint, _smokes[si].Center))
-				{
-					smokeOccluded = true;
-					break;
-				}
-			}
-		}
+		bool smokeOccluded = targetIndex >= 0 && IsSmokeOccluded(eye, hitPoint);
 
 		if (isFreshAttack && targetIndex >= 0 && st.ContactStartCommand >= 0)
 		{
@@ -557,14 +502,6 @@ internal sealed class TriggerbotDetector
 		st.LastAnglesValid = true;
 	}
 
-	public void OnWeaponFire(IPlayer player, string weapon, int currentTick)
-	{
-		// Intentional no-op:
-		// Triggerbot initiation is strictly evaluated on fresh clicks (cmd.IsFreshAttack in OnSetupMove).
-		// Creating pending attacks from weapon_fire during automatic fire cycles leads to false positives
-		// when holding spray through doorways or corners.
-	}
-
 	public void OnPlayerHurt(IPlayer attacker, IPlayer victim, string weapon, int damage, int? commandNumber, DateTime? nowOverride = null)
 	{
 		if (!_config.Enabled || !AimbotDetector.IsEligibleHuman(attacker) || !victim.IsValid || damage <= 0)
@@ -595,8 +532,8 @@ internal sealed class TriggerbotDetector
 		if (pendingMatch.TargetIndex != victim.PlayerID)
 			return;
 
-		string normWeapon = weapon.StartsWith("weapon_", StringComparison.OrdinalIgnoreCase) ? weapon[7..] : weapon;
-		if (!BallisticWeapons.Contains(normWeapon) || normWeapon.Equals("revolver", StringComparison.OrdinalIgnoreCase) || normWeapon.Equals("taser", StringComparison.OrdinalIgnoreCase) || pendingMatch.ReactionTicks < 0)
+		string normWeapon = AimbotDetector.StripWeaponPrefix(weapon);
+		if (!AimbotDetector.BallisticWeapons.Contains(normWeapon) || normWeapon.Equals("revolver", StringComparison.OrdinalIgnoreCase) || normWeapon.Equals("taser", StringComparison.OrdinalIgnoreCase) || pendingMatch.ReactionTicks < 0)
 			return;
 
 		DateTime now = nowOverride ?? DateTime.UtcNow;

@@ -1,7 +1,6 @@
 using SwiftlyS2.Shared.GameHooks;
 using System;
 using System.Collections.Generic;
-using Microsoft.Extensions.Logging;
 using SwiftlyS2.Shared;
 using SwiftlyS2.Shared.Players;
 using AegisAC.Configuration;
@@ -51,22 +50,6 @@ internal sealed class AntiAimDetector
         public DateTime LastUntrustedAlertTime = DateTime.MinValue;
         public DateTime LastSpinAlertTime = DateTime.MinValue;
 
-        public void Reset()
-        {
-            Array.Clear(Samples);
-            SampleHead = 0;
-            SampleCount = 0;
-            LastCommandNumber = -1;
-            LastServerTick = -1;
-            SpinScore = 0f;
-            SustainedSpinSeconds = 0f;
-            UntrustedDetections = 0;
-            SpinDetections = 0;
-            JitterDetections = 0;
-            LastUntrustedAlertTime = DateTime.MinValue;
-            LastSpinAlertTime = DateTime.MinValue;
-        }
-
         public void PushSample(AngleSample sample)
         {
             Samples[SampleHead] = sample;
@@ -78,8 +61,6 @@ internal sealed class AntiAimDetector
         }
     }
 
-    private readonly ISwiftlyCore? _core;
-    private readonly ILogger? _logger;
     private AntiAimConfig _config;
     private readonly NetworkSafetyMonitor? _networkSafety;
     private readonly Action<IPlayer?, string, string, PunishmentType>? _onViolation;
@@ -90,14 +71,10 @@ internal sealed class AntiAimDetector
     public long StatJitterDetections { get; private set; }
 
     public AntiAimDetector(
-        ISwiftlyCore? core,
-        ILogger? logger,
         AntiAimConfig config,
         NetworkSafetyMonitor? networkSafety = null,
         Action<IPlayer?, string, string, PunishmentType>? onViolation = null)
     {
-        _core = core;
-        _logger = logger;
         _config = config;
         _networkSafety = networkSafety;
         _onViolation = onViolation;
@@ -106,25 +83,6 @@ internal sealed class AntiAimDetector
         {
             _players[i] = new PlayerState();
         }
-    }
-
-    public AntiAimDetector(
-        ISwiftlyCore? core,
-        ILogger? logger,
-        AimbotConfig legacyConfig,
-        NetworkSafetyMonitor? networkSafety = null,
-        Action<IPlayer?, string, string, PunishmentType>? onViolation = null)
-        : this(
-            core,
-            logger,
-            new AntiAimConfig
-            {
-                Enabled = legacyConfig.Enabled && legacyConfig.EnableAntiAim,
-                Punishment = legacyConfig.Punishment
-            },
-            networkSafety,
-            onViolation)
-    {
     }
 
     public void UpdateConfig(AntiAimConfig config) => _config = config;
@@ -141,7 +99,7 @@ internal sealed class AntiAimDetector
         StatJitterDetections = 0;
         for (int i = 0; i <= MaxPlayers; i++)
         {
-            _players[i].Reset();
+            _players[i] = new PlayerState();
         }
     }
 
@@ -149,13 +107,15 @@ internal sealed class AntiAimDetector
     {
         if (slot >= 0 && slot <= MaxPlayers)
         {
-            _players[slot].Reset();
+            _players[slot] = new PlayerState();
         }
     }
 
     public void OnProcessUsercmds(IPlayer player, List<IUserCmd> cmds, int serverTick)
     {
-        if (!_config.Enabled || !AimbotDetector.IsEligibleHuman(player) || cmds.Count == 0)
+        // The host only calls this with a non-empty batch for a valid player whose pawn is alive;
+        // bots still have to be filtered here.
+        if (!_config.Enabled || !AimbotDetector.IsEligibleHuman(player))
         {
             return;
         }
@@ -166,13 +126,8 @@ internal sealed class AntiAimDetector
             return;
         }
 
-        var pawn = player.PlayerPawn;
-        if (pawn == null || !pawn.IsValid || pawn.LifeState != 0)
-        {
-            return;
-        }
+        var pawn = player.PlayerPawn!;
 
-        string playerName = player.Controller?.PlayerName ?? $"Player#{slot}";
         var state = _players[slot];
         bool isAirborne = (pawn.Flags & 1u) == 0;
 
@@ -198,13 +153,13 @@ internal sealed class AntiAimDetector
             if (b.Accessor.HasField("viewangles"))
             {
                 QAngle baseAngles = b.Viewangles;
-                if (_config.EnableUntrustedCheck && !VerifyAngles(slot, player, playerName, baseAngles, "base viewangles"))
+                if (_config.EnableUntrustedCheck && !VerifyAngles(slot, player, baseAngles, "base viewangles"))
                 {
                     state.LastCommandNumber = cmdNum;
                     continue;
                 }
 
-                RecordAngleSample(slot, serverTick, cmdNum, baseAngles, isShot, player, playerName, isAirborne, hasMouseInput);
+                RecordAngleSample(slot, serverTick, cmdNum, baseAngles, isShot, player, isAirborne, hasMouseInput);
             }
 
             if (_config.EnableUntrustedCheck && pb.InputHistory != null)
@@ -214,7 +169,7 @@ internal sealed class AntiAimDetector
                     var entry = pb.InputHistory.Get(i);
                     if (entry.Accessor.HasField("view_angles"))
                     {
-                        if (!VerifyAngles(slot, player, playerName, entry.ViewAngles, "input_history viewangles", maxPitch: 95.0f))
+                        if (!VerifyAngles(slot, player, entry.ViewAngles, "input_history viewangles", maxPitch: 95.0f))
                         {
                             break;
                         }
@@ -231,7 +186,6 @@ internal sealed class AntiAimDetector
         QAngle angles,
         bool isShot = false,
         IPlayer? player = null,
-        string playerName = "TestPlayer",
         bool isAirborne = false,
         bool hasMouseInput = true)
     {
@@ -240,7 +194,7 @@ internal sealed class AntiAimDetector
             return false;
         }
 
-        if (_config.EnableUntrustedCheck && !VerifyAngles(slot, player, playerName, angles, "setup_move"))
+        if (_config.EnableUntrustedCheck && !VerifyAngles(slot, player, angles, "setup_move"))
         {
             return true;
         }
@@ -258,33 +212,33 @@ internal sealed class AntiAimDetector
             HasMouseInput = hasMouseInput
         });
 
-        return _config.EnableSpinbotCheck && EvaluateMotion(slot, player, playerName);
+        return _config.EnableSpinbotCheck && EvaluateMotion(slot, player);
     }
 
-    private bool VerifyAngles(int slot, IPlayer? player, string playerName, QAngle angles, string context, float maxPitch = 89.5f)
+    private bool VerifyAngles(int slot, IPlayer? player, QAngle angles, string context, float maxPitch = 89.5f)
     {
         if (!AimMath.IsFinite(angles))
         {
-            FlagUntrusted(slot, player, playerName, $"Non-finite {context} (X={angles.X}, Y={angles.Y}, Z={angles.Z})");
+            FlagUntrusted(slot, player, $"Non-finite {context} (X={angles.X}, Y={angles.Y}, Z={angles.Z})");
             return false;
         }
 
         if (angles.X < -maxPitch || angles.X > maxPitch)
         {
-            FlagUntrusted(slot, player, playerName, $"Extreme pitch out of bounds ({angles.X:F2}° in {context})");
+            FlagUntrusted(slot, player, $"Extreme pitch out of bounds ({angles.X:F2}° in {context})");
             return false;
         }
 
         if (MathF.Abs(angles.Z) > 50.0f)
         {
-            FlagUntrusted(slot, player, playerName, $"Extreme roll angle ({angles.Z:F2}° in {context})");
+            FlagUntrusted(slot, player, $"Extreme roll angle ({angles.Z:F2}° in {context})");
             return false;
         }
 
         return true;
     }
 
-    private void FlagUntrusted(int slot, IPlayer? player, string playerName, string reason)
+    private void FlagUntrusted(int slot, IPlayer? player, string reason)
     {
         var state = _players[slot];
         DateTime now = DateTime.UtcNow;
@@ -299,12 +253,11 @@ internal sealed class AntiAimDetector
             StatUntrustedDetections++;
 
             string details = $"Anti-Untrusted exploit detected: {reason}. (#{incidentCount})";
-            _logger?.LogWarning("[AegisAC] [AntiAim] {Name} {Details}", playerName, details);
             _onViolation?.Invoke(player, "Untrusted", details, _config.Punishment);
         }
     }
 
-    private bool EvaluateMotion(int slot, IPlayer? player, string playerName)
+    private bool EvaluateMotion(int slot, IPlayer? player)
     {
         var state = _players[slot];
         if (state.SampleCount < 10)
@@ -493,7 +446,6 @@ internal sealed class AntiAimDetector
                 StatSpinDetections++;
 
                 string details = $"{mode}: {degPerSecond:F0} deg/s, total={totalAbsYaw:F0} deg, consistency={directionalConsistency:F2}, flips={jitterFlipSteps} (#{state.SpinDetections})";
-                _logger?.LogWarning("[AegisAC] [AntiAim] {Name} detected for {Details}", playerName, details);
                 _onViolation?.Invoke(player, mode, details, _config.Punishment);
                 return true;
             }

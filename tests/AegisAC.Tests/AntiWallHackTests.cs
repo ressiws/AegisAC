@@ -177,24 +177,45 @@ public class AntiWallHackTests
 	}
 
 	[Fact]
-	public void PairVisibilityTracker_Invalidate_ResetsQueryAndSetsDeadline()
+	public void PairVisibilityTracker_Hold_KeepsPairVisibleUntilDeadline()
+	{
+		var tracker = new PairVisibilityTracker();
+		tracker.Reset();
+
+		// Damage at tick 300 holds the pair for 48 ticks, even if the traces say hidden.
+		tracker.Hold(5, 6, 348);
+		tracker.BeginTick();
+		Assert.False(tracker.NeedsQuery(5, 6, 340));
+		Assert.False(tracker.IsHidden(5, 6, 340));
+
+		tracker.BeginTick();
+		Assert.True(tracker.NeedsQuery(5, 6, 349));
+		tracker.CompleteQuery(5, 6, 349, 48, OcclusionResult.Hidden);
+		Assert.True(tracker.IsHidden(5, 6, 349));
+	}
+
+	[Fact]
+	public void CornerPredictor_CalculateLead_UsesHorizonBeyond200ms()
+	{
+		// 0.12 s base + 0.15 s ping: the lead must keep growing past the old 0.20 s cap.
+		var lead = CornerPredictor.CalculateLead(new Vector3(250f, 0f, 0f), 0f, 0, 0.27f, 96f);
+		Assert.InRange(lead.X, 67f, 68f);
+	}
+
+	[Fact]
+	public void PairVisibilityTracker_Invalidate_TracesAgainAtOnce()
 	{
 		var tracker = new PairVisibilityTracker();
 		tracker.Reset();
 
 		int viewer = 3;
 		int target = 4;
-		int graceTicks = 12;
+		tracker.CompleteQuery(viewer, target, 100, 48, OcclusionResult.Visible);
 
-		tracker.Invalidate(viewer, 200, graceTicks);
-
-		// NeedsQuery is false during immediate invalidation grace period
-		Assert.False(tracker.NeedsQuery(viewer, target, 205));
-		Assert.False(tracker.IsHidden(viewer, target, 205));
-
-		// After grace period passes, query is needed again
+		// A (re)spawned pawn gets no grace: it is traced on the next tick instead of being sent to every enemy.
+		tracker.Invalidate(target);
 		tracker.BeginTick();
-		Assert.True(tracker.NeedsQuery(viewer, target, 220));
+		Assert.True(tracker.NeedsQuery(viewer, target, 101));
 	}
 
 	[Fact]

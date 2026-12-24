@@ -19,8 +19,9 @@ internal static class CornerPredictor
 			return Vector3.Zero;
 		}
 
-		seconds = Math.Min(seconds, 0.20f);
-		maxDistance = Math.Min(maxDistance, 64.0f);
+		// The horizon is the prediction time plus the viewer's ping (up to 0.20 s), so cap it above 0.20 s or ping is ignored.
+		seconds = Math.Min(seconds, 0.45f);
+		maxDistance = Math.Min(maxDistance, 96.0f);
 		Vector3 lead = velocity * seconds;
 
 		// Input buttons: IN_FORWARD(8), IN_BACK(16), IN_MOVERIGHT(1024 / 0x400), IN_MOVELEFT(512 / 0x200)

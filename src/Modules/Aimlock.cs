@@ -129,7 +129,6 @@ internal sealed class AimlockDetector
 	private float MinimumDistance => _config.MinimumDistance;
 	private float MinimumTargetTravel => _config.MinimumTargetTravel;
 	private static readonly TimeSpan EvidenceWindow = TimeSpan.FromMinutes(5);
-	private static readonly float[] BodyHeights = [8.0f, 46.0f, 64.0f]; // Feet, Chest, Head
 
 	private AimlockConfig _config;
 	private readonly Func<int, PositionFrame?> _findFrame;
@@ -338,7 +337,7 @@ internal sealed class AimlockDetector
 		maximumError = 0.0f;
 		requiredTargetDisplacement = 0.0f;
 
-		if (bodyPoint < 0 || bodyPoint >= BodyHeights.Length)
+		if (bodyPoint < 0 || bodyPoint >= AimMath.BodyPointCount)
 			return false;
 
 		float height = AimMath.BodyHeight(bodyPoint, target.Crouched);
@@ -434,7 +433,7 @@ internal sealed class AimlockDetector
 
 			// Fast angular cone pre-filter: Check all 3 body points
 			bool withinCone = false;
-			for (int bp = 0; bp < BodyHeights.Length; bp++)
+			for (int bp = 0; bp < AimMath.BodyPointCount; bp++)
 			{
 				float bx = currentTarget.Origin.X - sample.EyePosition.X;
 				float by = currentTarget.Origin.Y - sample.EyePosition.Y;
@@ -471,7 +470,7 @@ internal sealed class AimlockDetector
 				if (historicalTarget.Origin.Distance(sample.EyePosition) < MinimumDistance)
 					continue;
 
-				for (int bodyPoint = 0; bodyPoint < BodyHeights.Length; bodyPoint++)
+				for (int bodyPoint = 0; bodyPoint < AimMath.BodyPointCount; bodyPoint++)
 				{
 					if (!MeasureTarget(sample, historicalTarget, bodyPoint, aimForward, out var bearing, out var targetPt, out var error, out var maximumError, out _) || error > maximumError)
 						continue;

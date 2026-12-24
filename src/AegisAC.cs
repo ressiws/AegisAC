@@ -30,7 +30,7 @@ namespace AegisAC;
 public sealed class AegisAC : BasePlugin
 {
 	private AegisConfig _config = new();
-	private string Prefix => !string.IsNullOrWhiteSpace(_config.Prefix) ? _config.Prefix : "AegisAC";
+	private string Prefix => _config.Prefix;
 	private PunishmentManager _punishmentManager = null!;
 	private NetworkSafetyMonitor _networkSafety = null!;
 	private AimbotDetector _detector = null!;
@@ -64,7 +64,7 @@ public sealed class AegisAC : BasePlugin
 			});
 
 		LoadConfig();
-		_configChangeToken = ChangeToken.OnChange(() => Core.Configuration.Manager.GetReloadToken(), LoadConfig);
+		_configChangeToken = ChangeToken.OnChange(() => Core.Configuration.Manager.GetReloadToken(), () => Core.Scheduler.NextTick(LoadConfig));
 
 		_punishmentManager = new PunishmentManager(Core, _config);
 		_conviction = new ConvictionEngine(_config.Conviction);
@@ -83,7 +83,7 @@ public sealed class AegisAC : BasePlugin
 			Core.Trace,
 			id => Core.PlayerManager.GetPlayer(id),
 			(a, b) => _detector.AreEnemies(a, b),
-			AnnounceTriggerbot,
+			(p, detection, evidence) => AnnounceDetection(p, "Triggerbot", detection, evidence, _config.Triggerbot.Punishment),
 			msg => { if (Utils.DebugMode) Utils.ConsoleLog(msg); },
 			tick => _detector.FindFrame(tick),
 			_networkSafety);
@@ -93,32 +93,20 @@ public sealed class AegisAC : BasePlugin
 			tick => _detector.FindFrame(tick),
 			id => Core.PlayerManager.GetPlayer(id),
 			(a, b) => _detector.AreEnemies(a, b),
-			AnnounceAimlock,
+			(p, detection, evidence) => AnnounceDetection(p, "Aimlock", detection, evidence, _config.Aimlock.Punishment),
 			msg => { if (Utils.DebugMode) Utils.ConsoleLog(msg); },
 			Core.Trace,
 			networkSafety: _networkSafety);
 
 		_antiAim = new AntiAimDetector(
-			Core,
-			null,
 			_config.AntiAim,
 			_networkSafety,
-			(player, detection, details, _) =>
-			{
-				if (player != null)
-					AnnounceAntiAim(player, detection, details);
-			});
+			Announcer("AntiAim"));
 
 		_movement = new MovementDetector(
-			Core,
-			null,
 			_config.Movement,
 			_networkSafety,
-			(player, detection, details, _) =>
-			{
-				if (player != null)
-					AnnounceMovement(player, detection, details);
-			},
+			Announcer("Movement"),
 			() =>
 			{
 				try
@@ -129,38 +117,34 @@ public sealed class AegisAC : BasePlugin
 				{
 					return false;
 				}
+			},
+			() =>
+			{
+				try
+				{
+					return Core.ConVar.Find<bool>("sv_autobunnyhopping")?.Value == true
+						|| Core.ConVar.Find<bool>("sv_enablebunnyhopping")?.Value == true;
+				}
+				catch
+				{
+					return false;
+				}
 			});
 
 		_exploits = new ExploitsDetector(
-			Core,
-			null,
 			_config.Exploits,
 			_networkSafety,
-			(player, detection, details, _) =>
-			{
-				if (player != null)
-					AnnounceExploits(player, detection, details);
-			});
+			Announcer("Exploits"));
 
 		_dllInjection = new DllInjectionDetector(
 			Core,
-			null,
 			_config.DllInjection,
-			(player, detection, details, _) =>
-			{
-				if (player != null)
-					AnnounceDllInjection(player, detection, details);
-			});
+			Announcer("DllInjection"));
 
 		_cvarScanner = new CVarScannerDetector(
 			Core,
-			null,
 			_config.CVarScanner,
-			(player, detection, details, _) =>
-			{
-				if (player != null)
-					AnnounceCVar(player, detection, details);
-			},
+			Announcer("CVarScanner"),
 			() =>
 			{
 				try
@@ -174,6 +158,7 @@ public sealed class AegisAC : BasePlugin
 			});
 
 		_antiWallHack = new AntiWallHackDetector(Core, _config.AntiWallHack);
+		RefreshTeammatesAreEnemies();
 
 		Core.GameHooks.Controller.ProcessUsercmds.Pre += OnProcessUsercmds;
 		Core.GameHooks.Movement.SetupMove.Pre += OnSetupMove;
@@ -191,7 +176,7 @@ public sealed class AegisAC : BasePlugin
 			Utils.ConsoleLog($"CMsgTEFireBullets netmessage hook unavailable (using conservative spread fallback): {ex.Message}");
 		}
 
-		Utils.Log("initialized. Commands: aegis_status aegis_suspects aimbot_status silentaim_status triggerbot_status aimlock_status antiaim_status dllinjection_status cvar_status awh_status aegis_reload");
+		Utils.Log("initialized. Commands: aegis_status [module] aegis_suspects aegis_reload");
 	}
 
 	public override void Unload()
@@ -222,6 +207,8 @@ public sealed class AegisAC : BasePlugin
 		if (loaded != null)
 		{
 			_config = loaded;
+			if (string.IsNullOrWhiteSpace(_config.Prefix))
+				_config.Prefix = "AegisAC";
 			Utils.Prefix = Prefix;
 			RefreshTeammatesAreEnemies();
 			Utils.DebugMode = _config.Debug;
@@ -245,11 +232,10 @@ public sealed class AegisAC : BasePlugin
 		{
 			if (Core.ConVar.Find<bool>("mp_teammates_are_enemies")?.Value is bool cvarVal)
 			{
-				_config.Aimbot.TeammatesAreEnemies = cvarVal;
+				if (_detector != null)
+					_detector.TeammatesAreEnemies = cvarVal;
 				if (_antiWallHack != null)
-				{
 					_antiWallHack.TeammatesAreEnemies = cvarVal;
-				}
 			}
 		}
 		catch { }
@@ -365,10 +351,6 @@ public sealed class AegisAC : BasePlugin
 		_cvarScanner.ResetPlayer(e.PlayerId);
 		_antiWallHack.ResetPlayer(e.PlayerId);
 		_conviction?.ResetPlayer(e.PlayerId);
-		if (Core.PlayerManager.GetPlayer(e.PlayerId) is { } p && p.SteamID > 0)
-		{
-			_conviction?.ResetPlayer(p.SteamID);
-		}
 		var keysToRemove = _lastStaffAlertTimes.Keys.Where(k => k.Slot == e.PlayerId).ToList();
 		foreach (var k in keysToRemove)
 		{
@@ -405,10 +387,6 @@ public sealed class AegisAC : BasePlugin
 				player,
 				e.Weapon ?? "",
 				CurrentTick);
-			_triggerbot.OnWeaponFire(
-				player,
-				e.Weapon ?? "",
-				CurrentTick);
 			_exploits.OnWeaponFire(player, CurrentTick);
 		}
 
@@ -422,7 +400,8 @@ public sealed class AegisAC : BasePlugin
 		var victim = e.UserIdPlayer;
 		if (attacker is { IsValid: true } && victim is { IsValid: true })
 		{
-			int? matchedCmd = _detector.OnPlayerHurt(attacker, victim, e.Weapon ?? "", CurrentTick);
+			_antiWallHack?.OnDamage(attacker.PlayerID, victim.PlayerID, e.Weapon ?? "", CurrentTick);
+			int? matchedCmd = _detector.OnPlayerHurt(attacker, victim, e.Weapon ?? "", CurrentTick, (int)e.ActualHitGroup);
 			_triggerbot.OnPlayerHurt(attacker, victim, e.Weapon ?? "", e.ActualDmgHealth, matchedCmd);
 		}
 		return HookResult.Continue;
@@ -435,6 +414,7 @@ public sealed class AegisAC : BasePlugin
 		var victim = e.UserIdPlayer;
 		if (attacker is { IsValid: true } && victim is { IsValid: true })
 		{
+			_antiWallHack?.OnDeath(attacker.PlayerID, victim.PlayerID, CurrentTick);
 			var pawn = attacker.PlayerPawn;
 			bool inAir = pawn is { IsValid: true } && (pawn.Flags & 1u) == 0;
 			bool noScope = pawn is { IsValid: true } && !pawn.IsScoped;
@@ -478,132 +458,88 @@ public sealed class AegisAC : BasePlugin
 		return HookResult.Continue;
 	}
 
-	[GameEventHandler(HookMode.Post)]
-	public HookResult OnRoundEnd(EventRoundEnd e)
-	{
-		_antiWallHack?.OnRoundEnd();
-		return HookResult.Continue;
-	}
-
-	[GameEventHandler(HookMode.Post)]
-	public HookResult OnRoundFreezeEnd(EventRoundFreezeEnd e)
-	{
-		_antiWallHack?.OnRoundStart();
-		return HookResult.Continue;
-	}
+	private (string Key, string Label, Func<string> Stats)[] StatusModules() =>
+	[
+		("aimbot", "Aimbot", _detector.Stats),
+		("silentaim", "SilentAim", _detector.SilentAim.Stats),
+		("triggerbot", "Triggerbot", _triggerbot.Stats),
+		("aimlock", "Aimlock", _aimlock.Stats),
+		("antiaim", "AntiAim", _antiAim.Stats),
+		("movement", "Movement", _movement.Stats),
+		("exploits", "Exploits", _exploits.Stats),
+		("dllinjection", "DllInjection", _dllInjection.Stats),
+		("cvar", "CVarScanner", _cvarScanner.Stats),
+		("awh", "AntiWallHack", _antiWallHack.Stats),
+	];
 
 	[Command("aegis_status", registerRaw: true, permission: "@css/root")]
 	[CommandAlias("aegisstatus", registerRaw: true)]
-	public void AegisStatusCommand(ICommandContext context)
-	{
-		if (!_config.Debug)
-		{
-			context.Reply($"[{Prefix}] Debug mode is disabled. Set \"Debug\": true in config.jsonc to inspect live module telemetry.");
-			return;
-		}
-
-		context.Reply($"[{Prefix} Status] tick={CurrentTick} map={CurrentMapName}");
-		context.Reply($"  Aimbot      : {_detector.Stats()}");
-		context.Reply($"  SilentAim   : {_detector.SilentAim.Stats()}");
-		context.Reply($"  Triggerbot  : {_triggerbot.Stats()}");
-		context.Reply($"  Aimlock     : {_aimlock.Stats()}");
-		context.Reply($"  AntiAim     : {_antiAim.Stats()}");
-		context.Reply($"  Movement    : {_movement.Stats()}");
-		context.Reply($"  Exploits    : {_exploits.Stats()}");
-		context.Reply($"  DllInjection: {_dllInjection.Stats()}");
-		context.Reply($"  CVarScanner : {_cvarScanner.Stats()}");
-		context.Reply($"  AntiWallHack: {_antiWallHack.Stats()}");
-	}
+	public void AegisStatusCommand(ICommandContext context) => ReplyStatus(context, context.Args.FirstOrDefault());
 
 	[Command("aimbot_status", registerRaw: true, permission: "@css/root")]
-	public void AimbotStatusCommand(ICommandContext context)
-	{
-		if (!_config.Debug)
-		{
-			context.Reply($"[{Prefix}] Debug mode is disabled.");
-			return;
-		}
-
-		context.Reply($"[{Prefix} Aimbot] tick={CurrentTick} {_detector.Stats()}");
-	}
+	public void AimbotStatusCommand(ICommandContext context) => ReplyStatus(context, "aimbot");
 
 	[Command("silentaim_status", registerRaw: true, permission: "@css/root")]
-	public void SilentAimStatusCommand(ICommandContext context)
-	{
-		if (!_config.Debug)
-		{
-			context.Reply($"[{Prefix}] Debug mode is disabled.");
-			return;
-		}
-
-		context.Reply($"[{Prefix} SilentAim] tick={CurrentTick} {_detector.SilentAim.Stats()}");
-	}
+	public void SilentAimStatusCommand(ICommandContext context) => ReplyStatus(context, "silentaim");
 
 	[Command("triggerbot_status", registerRaw: true, permission: "@css/root")]
-	public void TriggerbotStatusCommand(ICommandContext context)
-	{
-		if (!_config.Debug)
-		{
-			context.Reply($"[{Prefix}] Debug mode is disabled.");
-			return;
-		}
-
-		context.Reply($"[{Prefix} Triggerbot] tick={CurrentTick} {_triggerbot.Stats()}");
-	}
+	public void TriggerbotStatusCommand(ICommandContext context) => ReplyStatus(context, "triggerbot");
 
 	[Command("aimlock_status", registerRaw: true, permission: "@css/root")]
-	public void AimlockStatusCommand(ICommandContext context)
-	{
-		if (!_config.Debug)
-		{
-			context.Reply($"[{Prefix}] Debug mode is disabled.");
-			return;
-		}
-
-		context.Reply($"[{Prefix} Aimlock] tick={CurrentTick} {_aimlock.Stats()}");
-	}
+	public void AimlockStatusCommand(ICommandContext context) => ReplyStatus(context, "aimlock");
 
 	[Command("antiaim_status", registerRaw: true, permission: "@css/root")]
-	public void AntiAimStatusCommand(ICommandContext context)
-	{
-		if (!_config.Debug)
-		{
-			context.Reply($"[{Prefix}] Debug mode is disabled.");
-			return;
-		}
+	public void AntiAimStatusCommand(ICommandContext context) => ReplyStatus(context, "antiaim");
 
-		context.Reply($"[{Prefix} AntiAim] tick={CurrentTick} {_antiAim.Stats()}");
-	}
+	[Command("movement_status", registerRaw: true, permission: "@css/root")]
+	public void MovementStatusCommand(ICommandContext context) => ReplyStatus(context, "movement");
+
+	[Command("exploits_status", registerRaw: true, permission: "@css/root")]
+	public void ExploitsStatusCommand(ICommandContext context) => ReplyStatus(context, "exploits");
 
 	[Command("dllinjection_status", registerRaw: true, permission: "@css/root")]
-	public void DllInjectionStatusCommand(ICommandContext context)
-	{
-		if (!_config.Debug)
-		{
-			context.Reply($"[{Prefix}] Debug mode is disabled.");
-			return;
-		}
-
-		context.Reply($"[{Prefix} DllInjection] tick={CurrentTick} {_dllInjection.Stats()}");
-	}
+	public void DllInjectionStatusCommand(ICommandContext context) => ReplyStatus(context, "dllinjection");
 
 	[Command("cvar_status", registerRaw: true, permission: "@css/root")]
-	public void CVarStatusCommand(ICommandContext context)
-	{
-		if (!_config.Debug)
-		{
-			context.Reply($"[{Prefix}] Debug mode is disabled.");
-			return;
-		}
-
-		context.Reply($"[{Prefix} CVarScanner] tick={CurrentTick} {_cvarScanner.Stats()}");
-	}
+	public void CVarStatusCommand(ICommandContext context) => ReplyStatus(context, "cvar");
 
 	[Command("awh_status", registerRaw: true, permission: "@css/root")]
 	[CommandAlias("antiwallhack_status", registerRaw: true)]
-	public void AntiWallHackStatusCommand(ICommandContext context)
+	public void AntiWallHackStatusCommand(ICommandContext context) => ReplyStatus(context, "awh");
+
+	private void ReplyStatus(ICommandContext context, string? module)
 	{
-		context.Reply($"[{Prefix} AntiWallHack] tick={CurrentTick} {_antiWallHack.Stats()}");
+		var modules = StatusModules();
+
+		if (module == null)
+		{
+			if (!_config.Debug)
+			{
+				context.Reply($"[{Prefix}] Debug mode is disabled. Set \"Debug\": true in config.jsonc to inspect live module telemetry.");
+				return;
+			}
+
+			context.Reply($"[{Prefix} Status] tick={CurrentTick} map={CurrentMapName}");
+			foreach (var m in modules)
+				context.Reply($"  {m.Label,-12}: {m.Stats()}");
+			return;
+		}
+
+		var match = Array.Find(modules, m => m.Key.Equals(module, StringComparison.OrdinalIgnoreCase));
+		if (match.Key == null)
+		{
+			context.Reply($"[{Prefix}] Unknown module '{module}'. Modules: {string.Join(' ', modules.Select(m => m.Key))}");
+			return;
+		}
+
+		// AntiWallHack stats stay readable without Debug (ShadowMode verification).
+		if (!_config.Debug && match.Key != "awh")
+		{
+			context.Reply($"[{Prefix}] Debug mode is disabled.");
+			return;
+		}
+
+		context.Reply($"[{Prefix} {match.Label}] tick={CurrentTick} {match.Stats()}");
 	}
 
 	[Command("aegis_reload", registerRaw: true, permission: "@css/root")]
@@ -697,20 +633,32 @@ public sealed class AegisAC : BasePlugin
 		Utils.Log($" \x04[{Prefix}]\x01 \x07{name}\x01 detected: \x0F{detection}\x01");
 		Utils.ConsoleLog($"[{moduleName}] {name} ({player.SteamID}) detected: {detection} — {evidence}");
 
-		_punishmentManager.Punish(player, punishment, moduleName, detection);
-
 		// Send private stealth in-game chat alert to online staff members
 		NotifyStaffInGame(player, moduleName, detection, evidence, isConviction: false);
 
-		// Feed detection telemetry into the Cumulative Conviction Engine
-		if (_conviction != null && _conviction.NoteEvidence(player, moduleName, detection, evidence, out bool convicted, out string convictionSummary))
+		// Feed detection telemetry into the Cumulative Conviction Engine before punishing: the player gets one
+		// punishment, the harsher of the two. Punishing for the module first kicked him before the conviction ban.
+		string convictionSummary = "";
+		bool convicted = _conviction != null && _conviction.NoteEvidence(player, moduleName, detection, out convictionSummary);
+		if (convicted && _config.Conviction.Punishment > punishment)
+			_punishmentManager.Punish(player, _config.Conviction.Punishment, "CumulativeConviction", convictionSummary);
+		else
+			_punishmentManager.Punish(player, punishment, moduleName, detection);
+
+		if (convicted)
 		{
 			string convDetails = $"Cumulative Conviction triggered for {name}: {convictionSummary}";
 			Utils.Log($" \x04[{Prefix}]\x01 \x07{name}\x01 \x0FCONVICTED\x01 by Cumulative Evidence Matrix: {convictionSummary}");
 			Utils.ConsoleLog($"[CumulativeConviction] {name} ({player.SteamID}) {convDetails}");
 			NotifyStaffInGame(player, "CumulativeConviction", "Convicted", convictionSummary, isConviction: true);
-			_punishmentManager.Punish(player, _config.Conviction.Punishment, "CumulativeConviction", convictionSummary);
 
+			Report("CumulativeConviction", "Convicted", _config.Conviction.Punishment, convictionSummary);
+		}
+
+		Report(moduleName, detection, punishment, evidence);
+
+		void Report(string module, string reportedDetection, PunishmentType action, string details)
+		{
 			if (_config.Telemetry.DumpIncidents)
 			{
 				IncidentDumper.DumpIncident(
@@ -722,10 +670,10 @@ public sealed class AegisAC : BasePlugin
 					player.SteamID,
 					player.UserID,
 					player.PlayerID,
-					"CumulativeConviction",
-					"Convicted",
-					_config.Conviction.Punishment.ToString(),
-					convictionSummary);
+					module,
+					reportedDetection,
+					action.ToString(),
+					details);
 			}
 
 			if (_config.Discord.Enabled && !string.IsNullOrWhiteSpace(_config.Discord.WebhookUrl))
@@ -737,47 +685,21 @@ public sealed class AegisAC : BasePlugin
 					CurrentTick,
 					name,
 					player.SteamID,
-					"CumulativeConviction",
-					"Convicted",
-					_config.Conviction.Punishment,
-					convictionSummary,
+					module,
+					reportedDetection,
+					action,
+					details,
 					Prefix);
 			}
 		}
-
-		if (_config.Telemetry.DumpIncidents)
-		{
-			IncidentDumper.DumpIncident(
-				_config.Telemetry.IncidentsDirectory,
-				_config.ServerId,
-				CurrentMapName,
-				CurrentTick,
-				name,
-				player.SteamID,
-				player.UserID,
-				player.PlayerID,
-				moduleName,
-				detection,
-				punishment.ToString(),
-				evidence);
-		}
-
-		if (_config.Discord.Enabled && !string.IsNullOrWhiteSpace(_config.Discord.WebhookUrl))
-		{
-			DiscordWebhookNotifier.SendAlert(
-				_config.Discord.WebhookUrl,
-				_config.ServerId,
-				CurrentMapName,
-				CurrentTick,
-				name,
-				player.SteamID,
-				moduleName,
-				detection,
-				punishment,
-				evidence,
-				Prefix);
-		}
 	}
+
+	private Action<IPlayer?, string, string, PunishmentType> Announcer(string moduleName) =>
+		(player, detection, evidence, punishment) =>
+		{
+			if (player != null)
+				AnnounceDetection(player, moduleName, detection, evidence, punishment);
+		};
 
 	private void AnnounceAimbot(IPlayer player, string detection, string evidence)
 	{
@@ -786,41 +708,20 @@ public sealed class AegisAC : BasePlugin
 
 		if (isSilentAim)
 		{
-			AnnounceDetection(player, "SilentAim", detection, evidence, _config.SilentAim.Punishment);
+			AnnounceDetection(player, "SilentAim", detection, evidence,
+				detection.StartsWith("SILENT_AIM_", StringComparison.Ordinal) ? _config.SilentAim.ViewOffHitPunishment : _config.SilentAim.Punishment);
 			return;
 		}
 
-		AnnounceDetection(player, "Aimbot", detection, evidence, _config.Aimbot.Punishment);
-	}
-
-	private void AnnounceTriggerbot(IPlayer player, string detection, string evidence) =>
-		AnnounceDetection(player, "Triggerbot", detection, evidence, _config.Triggerbot.Punishment);
-
-	private void AnnounceAimlock(IPlayer player, string detection, string evidence) =>
-		AnnounceDetection(player, "Aimlock", detection, evidence, _config.Aimlock.Punishment);
-
-	[Command("movement_status", registerRaw: true, permission: "@css/root")]
-	public void MovementStatusCommand(ICommandContext context)
-	{
-		if (!_config.Debug)
+		// Detections ported from OSAntiCheat carry their own punishment (default none) until calibrated here.
+		var punishment = detection switch
 		{
-			context.Reply($"[{Prefix}] Debug mode is disabled.");
-			return;
-		}
-
-		context.Reply($"[{Prefix} Movement] tick={CurrentTick} {_movement.Stats()}");
-	}
-
-	[Command("exploits_status", registerRaw: true, permission: "@css/root")]
-	public void ExploitsStatusCommand(ICommandContext context)
-	{
-		if (!_config.Debug)
-		{
-			context.Reply($"[{Prefix}] Debug mode is disabled.");
-			return;
-		}
-
-		context.Reply($"[{Prefix} Exploits] tick={CurrentTick} {_exploits.Stats()}");
+			"BONE_LOCK" => _config.Aimbot.BoneLockPunishment,
+			"HEAD_SNAP" => _config.Aimbot.HeadSnapPunishment,
+			"BLIND_HS_BURST" => _config.Aimbot.BlindHeadshotBurstPunishment,
+			_ => _config.Aimbot.Punishment
+		};
+		AnnounceDetection(player, "Aimbot", detection, evidence, punishment);
 	}
 
 	[Command("aegis_suspects", registerRaw: true, permission: "@css/root")]
@@ -842,19 +743,4 @@ public sealed class AegisAC : BasePlugin
 			context.Reply($"#{i + 1} {s.PlayerName} (Steam: {s.SteamId}) Score: {s.DecayedScore:F1}/{_config.Conviction.ConvictionThreshold:F1} {status} | Modules: {modules}");
 		}
 	}
-
-	private void AnnounceAntiAim(IPlayer player, string detection, string evidence) =>
-		AnnounceDetection(player, "AntiAim", detection, evidence, _config.AntiAim.Punishment);
-
-	private void AnnounceMovement(IPlayer player, string detection, string evidence) =>
-		AnnounceDetection(player, "Movement", detection, evidence, _config.Movement.Punishment);
-
-	private void AnnounceExploits(IPlayer player, string detection, string evidence) =>
-		AnnounceDetection(player, "Exploits", detection, evidence, _config.Exploits.Punishment);
-
-	private void AnnounceDllInjection(IPlayer player, string detection, string evidence) =>
-		AnnounceDetection(player, "DllInjection", detection, evidence, _config.DllInjection.Punishment);
-
-	private void AnnounceCVar(IPlayer player, string detection, string evidence) =>
-		AnnounceDetection(player, "CVarScanner", detection, evidence, _config.CVarScanner.Punishment);
 }

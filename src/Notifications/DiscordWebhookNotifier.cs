@@ -30,8 +30,8 @@ public static class DiscordWebhookNotifier
 		string moduleName,
 		string detectionReason,
 		PunishmentType punishment,
-		string evidence = "",
-		string prefix = "AegisAC")
+		string evidence,
+		string prefix)
 	{
 		if (string.IsNullOrWhiteSpace(webhookUrl))
 			return;
@@ -40,45 +40,11 @@ public static class DiscordWebhookNotifier
 		{
 			try
 			{
-				string cleanPrefix = string.IsNullOrWhiteSpace(prefix) ? "AegisAC" : prefix;
-				int accentColor = punishment switch
+				var (accentColor, actionLabel, titleHeader, riskLevel) = punishment switch
 				{
-					PunishmentType.Ban => 0xE5485D,
-					PunishmentType.Kick => 0xE69A45,
-					_ => 0x8794A8
-				};
-
-				string actionLabel = punishment switch
-				{
-					PunishmentType.Ban =>
-						"🔴 **BANNED**",
-
-					PunishmentType.Kick =>
-						"🟠 **KICKED**",
-
-					_ =>
-						"⚪ **LOGGED ONLY** — No Punishment"
-				};
-
-				string titleHeader = punishment switch
-				{
-					PunishmentType.Ban => "## 🚨 CHEATER DETECTED & BANNED",
-					PunishmentType.Kick => "## ⚠️ SUSPICIOUS BEHAVIOR — KICKED",
-					_ => "## 🔍 SUSPICIOUS ACTIVITY FLAGGED"
-				};
-
-				string embedTitle = punishment switch
-				{
-					PunishmentType.Ban => "🚨 CHEATER BANNED — Aegis Anti-Cheat",
-					PunishmentType.Kick => "⚠️ PLAYER KICKED — Aegis Anti-Cheat",
-					_ => "🔍 SUSPICIOUS TELEMETRY — Aegis Anti-Cheat"
-				};
-
-				string riskLevel = punishment switch
-				{
-					PunishmentType.Ban => "🔴 **ACTION TAKEN — BAN ENFORCED**",
-					PunishmentType.Kick => "🟠 **ACTION TAKEN — PLAYER KICKED**",
-					_ => "⚪ **OBSERVATION MODE — TELEMETRY ONLY**"
+					PunishmentType.Ban => (0xE5485D, "🔴 **BANNED**", "## 🚨 CHEATER DETECTED & BANNED", "🔴 **ACTION TAKEN — BAN ENFORCED**"),
+					PunishmentType.Kick => (0xE69A45, "🟠 **KICKED**", "## ⚠️ SUSPICIOUS BEHAVIOR — KICKED", "🟠 **ACTION TAKEN — PLAYER KICKED**"),
+					_ => (0x8794A8, "⚪ **LOGGED ONLY** — No Punishment", "## 🔍 SUSPICIOUS ACTIVITY FLAGGED", "⚪ **OBSERVATION MODE — TELEMETRY ONLY**")
 				};
 
 				string verificationTier = moduleName switch
@@ -96,7 +62,7 @@ public static class DiscordWebhookNotifier
 				var components = new List<object>
 				{
 					Text(
-						$"### 🛡️ {cleanPrefix} Anti-Cheat  `APP`\n" +
+						$"### 🛡️ {prefix} Anti-Cheat  `APP`\n" +
 						"-# CS2 · Server-Sided Protection"
 					),
 
@@ -105,7 +71,7 @@ public static class DiscordWebhookNotifier
 					Text(
 						$"{titleHeader}\n" +
 						$"Player **{EscapeMarkdown(playerName)}** " +
-						$"has been flagged by {cleanPrefix} Anti-Cheat."
+						$"has been flagged by {prefix} Anti-Cheat."
 					),
 
 					Separator(),
@@ -170,7 +136,7 @@ public static class DiscordWebhookNotifier
 
 				components.Add(
 					Text(
-						$"-# {cleanPrefix.ToUpperInvariant()} ANTI-CHEAT FOR CS2 · " +
+						$"-# {prefix.ToUpperInvariant()} ANTI-CHEAT FOR CS2 · " +
 						$"SERVER-SIDED PROTECTION\n" +
 						$"-# {DateTimeOffset.UtcNow:yyyy-MM-dd HH:mm} UTC"
 					)
@@ -183,39 +149,14 @@ public static class DiscordWebhookNotifier
 					components = components.ToArray()
 				};
 
-				string displayEvidence = string.IsNullOrWhiteSpace(evidence) ? "None" : (evidence.Length > 900 ? evidence[..900] + "..." : evidence);
-				displayEvidence = displayEvidence.Replace("```", "'''");
-
-				var embed = new
-				{
-					title = embedTitle,
-					description = $"Player **{EscapeMarkdown(playerName)}** has been flagged by {cleanPrefix} Anti-Cheat.",
-					color = accentColor,
-					fields = new[]
-					{
-						new { name = "👤 Player", value = $"{EscapeInline(playerName)}\n{steamValue}", @inline = true },
-						new { name = "🛡️ Detection", value = $"**Module:** `{EscapeInline(moduleName)}`\n**Action:** {actionLabel}", @inline = true },
-						new { name = "🎮 Match Context", value = $"**Server:** `{EscapeInline(serverId)}`\n**Map:** `{EscapeInline(mapName)}`\n**Tick:** `{serverTick}`", @inline = true },
-						new { name = "🎯 Risk & Verification", value = $"{riskLevel}\n**Tier:** `{verificationTier}`", @inline = false },
-						new { name = "📋 Detection Details", value = $"`{EscapeInline(detectionReason)}`", @inline = false },
-						new { name = "📊 Incident Evidence", value = $"```text\n{displayEvidence}\n```", @inline = false }
-					},
-					footer = new { text = $"{cleanPrefix} Anti-Cheat · Server-Sided Protection · {DateTimeOffset.UtcNow:yyyy-MM-dd HH:mm} UTC" },
-					timestamp = DateTimeOffset.UtcNow.ToString("o")
-				};
-
 				var payload = new
 				{
-					username = $"{cleanPrefix} Anti-Cheat",
+					username = $"{prefix} Anti-Cheat",
 					avatar_url =
 						"https://raw.githubusercontent.com/ressiws/AegisAC/main/.github/assets/logo.jpg",
 
+					// IS_COMPONENTS_V2: Discord rejects content/embeds alongside it.
 					flags = ComponentsV2Flag,
-
-					embeds = new object[]
-					{
-						embed
-					},
 
 					components = new object[]
 					{
@@ -289,37 +230,16 @@ public static class DiscordWebhookNotifier
 		};
 	}
 
-	private static string AddComponentsQueryParameter(string url)
-	{
-		var builder = new UriBuilder(url);
-		var query = builder.Query.TrimStart('?');
-
-		// Avoid adding the parameter twice.
-		bool alreadyPresent = query
-			.Split('&', StringSplitOptions.RemoveEmptyEntries)
-			.Any(parameter =>
-				parameter.Split('=', 2)[0]
-					.Equals(
-						"with_components",
-						StringComparison.OrdinalIgnoreCase
-					)
-			);
-
-		if (!alreadyPresent)
-		{
-			builder.Query = string.IsNullOrEmpty(query)
-				? "with_components=true"
-				: $"{query}&with_components=true";
-		}
-
-		return builder.Uri.ToString();
-	}
+	private static string AddComponentsQueryParameter(string url) =>
+		url.Contains("with_components=", StringComparison.OrdinalIgnoreCase)
+			? url
+			: url + (url.Contains('?') ? "&" : "?") + "with_components=true";
 
 	private static string EscapeInline(string value)
 	{
 		return value
 			.Replace("\\", "\\\\")
-			.Replace("`", "\\`")
+			.Replace("`", "ˋ")
 			.Replace("\r", " ")
 			.Replace("\n", " ");
 	}

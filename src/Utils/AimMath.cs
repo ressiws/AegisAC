@@ -85,17 +85,6 @@ internal static class PlayerSnapshotProvider
 		return SyntheticPlayers.TryGetValue(player, out var s) ? s.Ping : 0u;
 	}
 
-	public static string GetName(IPlayer? player)
-	{
-		if (player == null)
-			return "#null";
-		if (player.Controller?.PlayerName is { Length: > 0 } name)
-			return name;
-		if (SyntheticPlayers.TryGetValue(player, out var s) && !string.IsNullOrEmpty(s.PlayerName))
-			return s.PlayerName;
-		return $"#{player.PlayerID}";
-	}
-
 	public static bool TryGetPawnTransform(
 		IPlayer? player,
 		out Vector origin,
@@ -237,11 +226,7 @@ internal static class AimMath
 	/// </summary>
 	public static class Baselines
 	{
-		/// <summary>SNAP_THRESHOLD: &gt;= 90 deg in &lt; 16ms (1 tick at 64Hz) -> instant rage aimbot detection.</summary>
-		public const float SnapThresholdDegrees = 90.0f;
-
 		/// <summary>MIN_HUMAN_REACTION: 150ms biological simple-reaction floor (~9.6 ticks at 64Hz).</summary>
-		public const float MinHumanReactionMs = 150.0f;
 		public const int MinHumanReactionTicks = 9;
 
 		/// <summary>MACRO_THRESHOLD: timing variance &lt; 0.01 (normalized seconds^2 / sub-tick cadence variance).</summary>
@@ -261,7 +246,7 @@ internal static class AimMath
 
 		/// <summary>PATTERN_VARIANCE: &lt; 8.157% relative pattern variance across RCS, smooth steps, and strafe/jump patterns.</summary>
 		public const float PatternVariancePercent = 8.157f;
-		public const float PatternVarianceRatio = 0.08157f;
+		public const float PatternVarianceRatio = PatternVariancePercent / 100.0f;
 	}
 
 	/// <summary>
@@ -273,49 +258,6 @@ internal static class AimMath
 		if (!float.IsFinite(distance) || distance <= Epsilon) return maxDeg;
 		float deg = MathF.Atan2(halfWidthUnits, distance) * Rad2Deg;
 		return Math.Clamp(deg, minDeg, maxDeg);
-	}
-
-	/// <summary>
-	/// Zero-allocation 3D slab test checking if a sightline segment [start, end] intersects an active smoke bounding box.
-	/// Ported from triggerbot validation (smokeHalfExtent = 160..320 units).
-	/// </summary>
-	public static bool SegmentTouchesSmokeBounds(in Vector start, in Vector end, in Vector center, float smokeHalfExtent = 220.0f)
-	{
-		float minFrac = 0.0f;
-		float maxFrac = 1.0f;
-
-		for (int axis = 0; axis < 3; axis++)
-		{
-			float s = axis == 0 ? start.X : axis == 1 ? start.Y : start.Z;
-			float e = axis == 0 ? end.X : axis == 1 ? end.Y : end.Z;
-			float c = axis == 0 ? center.X : axis == 1 ? center.Y : center.Z;
-
-			float delta = e - s;
-			float minBound = c - smokeHalfExtent;
-			float maxBound = c + smokeHalfExtent;
-
-			if (MathF.Abs(delta) < Epsilon)
-			{
-				if (s < minBound || s > maxBound)
-					return false;
-				continue;
-			}
-
-			float inv = 1.0f / delta;
-			float t1 = (minBound - s) * inv;
-			float t2 = (maxBound - s) * inv;
-			if (t1 > t2)
-			{
-				(t1, t2) = (t2, t1);
-			}
-
-			if (t1 > minFrac) minFrac = t1;
-			if (t2 < maxFrac) maxFrac = t2;
-			if (minFrac > maxFrac)
-				return false;
-		}
-
-		return true;
 	}
 
 	/// <summary>

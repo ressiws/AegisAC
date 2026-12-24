@@ -46,14 +46,26 @@ This guide provides solutions to common issues encountered when deploying, confi
      "PingAdaptivePrediction": true
    }
    ```
-2. **Increase Visible Grace Ticks**:
-   `VisibleGraceTicks` determines how long an entity remains transmitted after breaking line-of-sight. Increase from `12` to `16` or `20`:
+2. **Keep Visible Grace Ticks high**:
+   `VisibleGraceTicks` determines how long an entity remains transmitted after breaking line-of-sight. The default is `48` (750 ms); configs created before it may still say `12`:
    ```jsonc
    "AntiWallHack": {
-     "VisibleGraceTicks": 16
+     "VisibleGraceTicks": 48
    }
    ```
-3. **Check Transmission Mode**:
+3. **Keep culling off**:
+   `EnableCulling` hides enemies behind the viewer after a single torso trace. The client turns before the server sees it, so after a fast turn those enemies pop in. Configs created before the default changed may still say `true`:
+   ```jsonc
+   "AntiWallHack": {
+     "EnableCulling": false
+   }
+   ```
+4. **Measure it**:
+   `awh_status` shows `DeathsByHiddenAttacker=X/Y`: deaths where the attacker had been withheld from the victim in the 8 ticks before. Compare it before and after a change, in Shadow Mode too.
+   `SpottedReveals` counts pairs sent this tick because the game's own spotting saw them: if it stays 0 with players fighting, the spotting bits are not what we expect on this build.
+
+   Built in, nothing to set: the game's spotting overrides the traces; a standing viewer is also traced from one shoulder per tick (24 units, wider with ping), since his strafe-peek reaches the server a ping late; glass, fences, grates, foliage and cloth do not block, and doors and breakables never do; a spawned player gets no grace (it used to send everyone at round start).
+5. **Check Transmission Mode**:
    Ensure `TransmitCVarMode` is set appropriately:
    - `"1"`: Explicit client-side entity deletion (strictest wallhack neutralization).
    - `"0"`: Standard client entity dormancy (may feel smoother on high-latency connections).
@@ -74,8 +86,8 @@ This guide provides solutions to common issues encountered when deploying, confi
      "MaxTracesPerTick": 1024
    }
    ```
-2. **Enable Angle and Distance Culling**:
-   Ensure back-angle FOV and distance culling are active:
+2. **Angle and Distance Culling (last resort)**:
+   Saves traces, at the cost of pop-in after fast turns (see section 2):
    ```jsonc
    "AntiWallHack": {
      "EnableCulling": true

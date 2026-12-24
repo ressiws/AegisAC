@@ -25,9 +25,6 @@ public sealed class AimbotConfig
 	[JsonConverter(typeof(JsonStringEnumConverter))]
 	public PunishmentType Punishment { get; set; } = PunishmentType.None;
 
-	[Description("Treat teammates as enemies (useful for deathmatch or FFA servers).")]
-	public bool TeammatesAreEnemies { get; set; } = false;
-
 	[Description("Minimum single-tick snap angle in degrees required to trigger convergence aimbot detection (calibrated P99+ margin).")]
 	public float SnapAngleThreshold { get; set; } = 26.0f;
 
@@ -55,8 +52,26 @@ public sealed class AimbotConfig
 	[Description("Enable sub-tick silent-aim evaluation within the Aimbot pipeline (also configurable via the dedicated SilentAim section).")]
 	public bool EnableSilentAim { get; set; } = true;
 
-	[Description("Enable anti-aim evaluation (also configurable via the dedicated AntiAim section).")]
-	public bool EnableAntiAim { get; set; } = true;
+	[Description("Enable BONE_LOCK: 3 first-of-burst shots within 0.05° of an enemy's head centre in 20 minutes, the aim leaving the head (2°) between them.")]
+	public bool EnableBoneLock { get; set; } = true;
+
+	[Description("Punishment applied on BONE_LOCK: 'none', 'kick', or 'ban'. Report only until calibrated on your servers.")]
+	[JsonConverter(typeof(JsonStringEnumConverter))]
+	public PunishmentType BoneLockPunishment { get; set; } = PunishmentType.None;
+
+	[Description("Enable HEAD_SNAP: 2 shots in 20 minutes going from >= 5° off an enemy's head to within 0.05° of its centre in one tick.")]
+	public bool EnableHeadSnap { get; set; } = true;
+
+	[Description("Punishment applied on HEAD_SNAP: 'none', 'kick', or 'ban'. Report only until calibrated on your servers.")]
+	[JsonConverter(typeof(JsonStringEnumConverter))]
+	public PunishmentType HeadSnapPunishment { get; set; } = PunishmentType.None;
+
+	[Description("Enable BLIND_HS_BURST: headshot kills on 4 different enemies within 15 s, none of whom the killer had spotted (radar spotted state) in the previous 30 s.")]
+	public bool EnableBlindHeadshotBurst { get; set; } = true;
+
+	[Description("Punishment applied on BLIND_HS_BURST: 'none', 'kick', or 'ban'. Report only until calibrated on your servers.")]
+	[JsonConverter(typeof(JsonStringEnumConverter))]
+	public PunishmentType BlindHeadshotBurstPunishment { get; set; } = PunishmentType.None;
 }
 
 /// <summary>
@@ -85,6 +100,13 @@ public sealed class SilentAimConfig
 
 	[Description("Maximum angular difference in degrees between pre-shot and post-shot camera angles for Snap-Return detection (default: 3.5).")]
 	public float SnapReturnMaximumSurroundingAngle { get; set; } = 3.5f;
+
+	[Description("Enable silent aim by damage: SILENT_AIM_VIEW_OFF (3 first-of-burst hits in 20 min with the view >= 10° off every lag-compensated victim position) and SILENT_AIM_FAR_HS (precision-weapon head hits at >= 700u with the view >= 4° off, on 2 different enemies in one map).")]
+	public bool EnableViewOffHit { get; set; } = true;
+
+	[Description("Punishment applied on SILENT_AIM_VIEW_OFF and SILENT_AIM_FAR_HS: 'none', 'kick', or 'ban'. Report only until calibrated on your servers.")]
+	[JsonConverter(typeof(JsonStringEnumConverter))]
+	public PunishmentType ViewOffHitPunishment { get; set; } = PunishmentType.None;
 }
 
 /// <summary>
@@ -107,12 +129,6 @@ public sealed class TriggerbotConfig
 
 	[Description("Verify direct world line-of-sight and hitboxes to crosshair targets using native physics raycasts.")]
 	public bool EnableNativeTrace { get; set; } = true;
-
-	[Description("Enable isolated sub-2-tick synthetic click-release-click injection detection (SYNTHETIC_INPUT).")]
-	public bool EnableSyntheticInputCheck { get; set; } = true;
-
-	[Description("Exclude shots fired through active smoke grenade volumes from triggerbot reaction scoring.")]
-	public bool EnableSmokeCheck { get; set; } = true;
 }
 
 /// <summary>
@@ -191,6 +207,13 @@ public sealed class MovementConfig
 
 	[Description("Enable airborne AutoStrafe / Strafe Optimizer mechanical symmetry detection.")]
 	public bool EnableAutoStrafeCheck { get; set; } = true;
+
+	[Description("Enable BhopAirGain: speed gained mid-air over 5 chained jumps, median +40 u/s per hop at a median peak of 300 u/s. Off by itself while sv_autobunnyhopping or sv_enablebunnyhopping is 1.")]
+	public bool EnableAirGainCheck { get; set; } = true;
+
+	[Description("Punishment applied on BhopAirGain: 'none', 'kick', or 'ban'. Report only until calibrated on your servers.")]
+	[JsonConverter(typeof(JsonStringEnumConverter))]
+	public PunishmentType AirGainPunishment { get; set; } = PunishmentType.None;
 }
 
 /// <summary>
@@ -391,17 +414,26 @@ public sealed class AntiWallHackConfig
 	[Description("Maximum combat reveal distance in units for weapon gunfire (default: 1000.0 units).")]
 	public float CombatRevealDistance { get; set; } = 1000.0f;
 
-	[Description("Enable FOV back-angle and distance ray culling to optimize trace budgets in full servers.")]
-	public bool EnableCulling { get; set; } = true;
+	[Description("FOV back-angle and distance ray culling to save traces in full servers. Off by default: it hides enemies behind the viewer from a single torso trace, and the client turns before the server knows, so they pop in after a fast turn.")]
+	public bool EnableCulling { get; set; } = false;
 
 	[Description("sv_enable_donttransmit convar mode: '1' sends explicit client entity deletions so wallhacks cannot find hidden players, '0' uses legacy client dormancy, or 'preserve' to leave untouched.")]
 	public string TransmitCVarMode { get; set; } = "1";
 
 	[Description("Number of ticks an enemy remains visible to a player after breaking line of sight to prevent flickering/pop-in.")]
-	public int VisibleGraceTicks { get; set; } = 12;
+	public int VisibleGraceTicks { get; set; } = 48;
 
 	[Description("Maximum number of ray traces permitted per server tick to guarantee zero server frame lag.")]
 	public int MaxTracesPerTick { get; set; } = 2048;
+
+	[Description("Never send a player's spectator camera (observer pawn) to other players. It sits on whoever it follows, so it leaked hidden enemies to radars and ESP, and it is what cheat spectator lists read.")]
+	public bool HideCameras { get; set; } = true;
+
+	[Description("Drop the radar update (ProcessSpottedEntityUpdate) for a player when it carries an enemy that is hidden from him.")]
+	public bool BlockRadarOfHidden { get; set; } = true;
+
+	[Description("Sounds of an enemy hidden from a player only reach that player within this distance in units (0 = off). Gunshots are not affected.")]
+	public float HiddenSoundMaxDistance { get; set; } = 1200.0f;
 }
 
 /// <summary>

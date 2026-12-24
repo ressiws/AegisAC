@@ -11,7 +11,7 @@ public sealed class PunishmentManager
 {
 	private readonly ISwiftlyCore _core;
 	private AegisConfig _config;
-	private string Prefix => !string.IsNullOrWhiteSpace(_config.Prefix) ? _config.Prefix : "AegisAC";
+	private string Prefix => _config.Prefix;
 
 	public PunishmentManager(ISwiftlyCore core, AegisConfig config)
 	{

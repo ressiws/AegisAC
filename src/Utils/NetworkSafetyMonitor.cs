@@ -61,26 +61,13 @@ internal sealed class NetworkSafetyMonitor
 	public const float MaximumChoke = 0.02f;
 	public const int MaximumBurstCommandsPerTick = 5;
 	private static readonly TimeSpan NetworkWindow = TimeSpan.FromSeconds(5);
-	private static readonly TimeSpan SampleInterval = TimeSpan.FromMilliseconds(100);
 
 	private sealed class PlayerNetworkState
 	{
 		public readonly List<NetworkSafetySample> Samples = new(64);
 		public readonly List<DateTime> CommandGaps = new(64);
 		public readonly List<DateTime> CommandBursts = new(64);
-		public DateTime NextSampleTime = DateTime.MinValue;
 		public int LastCommandNumber = -1;
-		public int LastClientTick = -1;
-
-		public void Reset()
-		{
-			Samples.Clear();
-			CommandGaps.Clear();
-			CommandBursts.Clear();
-			NextSampleTime = DateTime.MinValue;
-			LastCommandNumber = -1;
-			LastClientTick = -1;
-		}
 	}
 
 	private readonly PlayerNetworkState[] _players = new PlayerNetworkState[AimbotDetector.MaxPlayers + 1];
@@ -91,41 +78,17 @@ internal sealed class NetworkSafetyMonitor
 			_players[i] = new PlayerNetworkState();
 	}
 
-	public static bool ShouldVeto(
-		float pingMilliseconds,
-		float jitterMilliseconds,
-		float incomingLoss,
-		float outgoingLoss,
-		float incomingChoke,
-		float outgoingChoke,
-		int commandBursts,
-		int unavailableSamples)
-	{
-		return pingMilliseconds >= MaximumPingMilliseconds
-			|| jitterMilliseconds >= MaximumJitterMilliseconds
-			|| incomingLoss >= MaximumLoss
-			|| outgoingLoss >= MaximumLoss
-			|| incomingChoke >= MaximumChoke
-			|| outgoingChoke >= MaximumChoke
-			|| commandBursts >= 2
-			|| unavailableSamples >= 3;
-	}
-
-	public void Reset()
+	public void ResetAll()
 	{
 		for (int i = 0; i < _players.Length; i++)
-			_players[i].Reset();
+			_players[i] = new PlayerNetworkState();
 	}
 
-	public void ResetAll() => Reset();
-
-	public void OnClientDisconnect(int playerId)
+	public void ResetPlayer(int playerId)
 	{
 		if (playerId >= 0 && playerId < _players.Length)
-			_players[playerId].Reset();
+			_players[playerId] = new PlayerNetworkState();
 	}
-
-	public void ResetPlayer(int playerId) => OnClientDisconnect(playerId);
 
 	public bool ShouldSkipDetection(int playerId, out NetworkSafetyEvidence evidence, DateTime? nowOverride = null)
 	{
@@ -160,9 +123,21 @@ internal sealed class NetworkSafetyMonitor
 	private static void Prune(PlayerNetworkState data, DateTime now)
 	{
 		DateTime cutoff = now - NetworkWindow;
-		data.Samples.RemoveAll(s => s.Time < cutoff);
-		data.CommandGaps.RemoveAll(t => t < cutoff);
-		data.CommandBursts.RemoveAll(t => t < cutoff);
+		RemoveBefore(data.Samples, static s => s.Time, cutoff);
+		RemoveBefore(data.CommandGaps, static t => t, cutoff);
+		RemoveBefore(data.CommandBursts, static t => t, cutoff);
+	}
+
+	// Same result as RemoveAll(x => time(x) < cutoff), without a capturing closure per call (this runs on every usercmd).
+	private static void RemoveBefore<T>(List<T> list, Func<T, DateTime> time, DateTime cutoff)
+	{
+		int keep = 0;
+		for (int i = 0; i < list.Count; i++)
+		{
+			if (time(list[i]) >= cutoff)
+				list[keep++] = list[i];
+		}
+		list.RemoveRange(keep, list.Count - keep);
 	}
 
 	public void SamplePlayer(IPlayer player, DateTime? nowOverride = null)
@@ -174,14 +149,8 @@ internal sealed class NetworkSafetyMonitor
 		if (id < 0 || id >= _players.Length)
 			return;
 
-		DateTime now = nowOverride ?? DateTime.UtcNow;
-		var data = _players[id];
-		if (data.NextSampleTime != DateTime.MinValue && now < data.NextSampleTime)
-			return;
-
-		data.NextSampleTime = now + SampleInterval;
-		var sample = CaptureSample(player, now);
-		RecordSample(id, sample);
+		// Host calls this every 16 ticks (~250 ms), so no extra throttle here.
+		RecordSample(id, CaptureSample(player, nowOverride ?? DateTime.UtcNow));
 	}
 
 	public void RecordSample(int playerId, NetworkSafetySample sample)
@@ -222,49 +191,6 @@ internal sealed class NetworkSafetyMonitor
 
 		if (lastCmd > data.LastCommandNumber)
 			data.LastCommandNumber = lastCmd;
-	}
-
-	public void OnProcessUsercmds(int playerId, ReadOnlySpan<(int CommandNumber, int ClientTick)> commands, DateTime? nowOverride = null)
-	{
-		if (playerId < 0 || playerId >= _players.Length || commands.Length == 0)
-			return;
-
-		DateTime now = nowOverride ?? DateTime.UtcNow;
-		var data = _players[playerId];
-		Prune(data, now);
-
-		if (commands.Length > MaximumBurstCommandsPerTick)
-		{
-			data.CommandBursts.Add(now);
-			if (data.CommandBursts.Count > 128)
-				data.CommandBursts.RemoveAt(0);
-		}
-
-		bool discontinuity = false;
-		for (int i = 0; i < commands.Length; i++)
-		{
-			var (cmdNum, clientTick) = commands[i];
-			if (cmdNum <= data.LastCommandNumber)
-			{
-				discontinuity = discontinuity || cmdNum < data.LastCommandNumber;
-				continue;
-			}
-
-			discontinuity = discontinuity
-				|| (data.LastCommandNumber >= 0 && cmdNum > data.LastCommandNumber + 1)
-				|| (clientTick >= 0 && data.LastClientTick >= 0 && (clientTick > data.LastClientTick + 1 || clientTick < data.LastClientTick));
-
-			data.LastCommandNumber = cmdNum;
-			if (clientTick >= 0)
-				data.LastClientTick = clientTick;
-		}
-
-		if (discontinuity)
-		{
-			data.CommandGaps.Add(now);
-			if (data.CommandGaps.Count > 256)
-				data.CommandGaps.RemoveAt(0);
-		}
 	}
 
 	public NetworkSafetyEvidence Evaluate(int playerId, DateTime? nowOverride = null)
@@ -323,7 +249,14 @@ internal sealed class NetworkSafetyMonitor
 		}
 
 		float jitter = variationSamples > 0 ? totalVariation / variationSamples : 0.0f;
-		bool vetoed = ShouldVeto(maxPing, jitter, maxInLoss, maxOutLoss, maxInChoke, maxOutChoke, commandBursts, unavailableSamples);
+		bool vetoed = maxPing >= MaximumPingMilliseconds
+			|| jitter >= MaximumJitterMilliseconds
+			|| maxInLoss >= MaximumLoss
+			|| maxOutLoss >= MaximumLoss
+			|| maxInChoke >= MaximumChoke
+			|| maxOutChoke >= MaximumChoke
+			|| commandBursts >= 2
+			|| unavailableSamples >= 3;
 
 		return new NetworkSafetyEvidence(
 			maxPing,

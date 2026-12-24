@@ -1,7 +1,6 @@
 using SwiftlyS2.Shared.GameHooks;
 using System;
 using System.Collections.Generic;
-using Microsoft.Extensions.Logging;
 using SwiftlyS2.Shared;
 using SwiftlyS2.Shared.Players;
 using SwiftlyS2.Shared.ProtobufDefinitions;
@@ -21,6 +20,22 @@ internal sealed class MovementDetector
     public const int MaxPlayers = 64;
     private const int MotionHistorySize = 16;
     private const float TickIntervalSeconds = 1.0f / 64.0f;
+
+    // Air gain thresholds from OSAntiCheat (Pintuzoft, MIT): honest chains peak at a +21 u/s windowed median over
+    // 124 sessions and +39 live, hands top out at 280 u/s; a strafe-synced script gains +67..+150 per hop at 300-400.
+    // What a jump arc is (not tunable): upward launch, 0.3-1.2 s airborne, <= 120u of height.
+    private const int NoChain = int.MaxValue / 2;
+    private const int ArcMinTicks = 19;           // 0.30 s at 64 tick
+    private const int ArcMaxTicks = 77;           // 1.20 s
+    private const float ArcMaxRise = 120f;
+    private const float ArcMinLaunchVz = 50f;
+    private const int ChainMaxGroundTicks = 14;   // re-jump within ~0.22 s of landing
+    private const float ChainMinLaunchSpeed = 120f;
+    private const float TeleportSpeed = 450f;
+    private const int AirGainWindowTicks = 90 * 64;
+    private const int AirGainMinArcs = 5;
+    private const float AirGainMedianGain = 40f;
+    private const float AirGainMedianPeak = 300f;
 
     internal struct AngleSample
     {
@@ -50,21 +65,14 @@ internal sealed class MovementDetector
 
         public DateTime LastMovementAlertTime = DateTime.MinValue;
 
-        public void Reset()
-        {
-            Array.Clear(Samples);
-            SampleHead = 0;
-            SampleCount = 0;
-            WasAirborne = false;
-            AirTicks = 0;
-            ConsecutivePerfBhops = 0;
-            ConsecutivePerfectNulls = 0;
-            LastLeftRightReleaseCmd = -1;
-            LastLeftRightReleaseWhen = -1f;
-            LastLeftRightReleasedButton = 0;
-            YawAccelPercent = 0f;
-            LastMovementAlertTime = DateTime.MinValue;
-        }
+        // Air gain (bhop script): the jump arc in flight and the chained arcs of the last 90 s
+        public int AirGainLastTick = int.MinValue;
+        public bool ArcInAir, ArcChained, ArcValid, HasPendingStarter;
+        public float ArcLaunchSpeed, ArcPeakSpeed, ArcZMin, ArcZMax;
+        public int ArcAirTicks;
+        public int GroundTicksSinceLand = NoChain;
+        public (int Tick, float Gain, float Peak) PendingStarter;
+        public readonly List<(int Tick, float Gain, float Peak)> Arcs = new(32);
 
         public void PushSample(int cmdNum, QAngle angles)
         {
@@ -77,32 +85,30 @@ internal sealed class MovementDetector
         }
     }
 
-    private readonly ISwiftlyCore? _core;
-    private readonly ILogger? _logger;
     private MovementConfig _config;
     private readonly NetworkSafetyMonitor? _networkSafety;
     private readonly Action<IPlayer?, string, string, PunishmentType>? _onViolation;
     private readonly Func<bool>? _isAutoBunnyhoppingActive;
+    private readonly Func<bool>? _isBunnyhopUncapped;
     private readonly PlayerMovementState[] _players = new PlayerMovementState[MaxPlayers + 1];
 
     public long StatBhopDetections { get; private set; }
     public long StatNullsDetections { get; private set; }
     public long StatStrafeDetections { get; private set; }
+    public long StatAirGainDetections { get; private set; }
 
     public MovementDetector(
-        ISwiftlyCore? core,
-        ILogger? logger,
         MovementConfig config,
         NetworkSafetyMonitor? networkSafety = null,
         Action<IPlayer?, string, string, PunishmentType>? onViolation = null,
-        Func<bool>? isAutoBunnyhoppingActive = null)
+        Func<bool>? isAutoBunnyhoppingActive = null,
+        Func<bool>? isBunnyhopUncapped = null)
     {
-        _core = core;
-        _logger = logger;
         _config = config;
         _networkSafety = networkSafety;
         _onViolation = onViolation;
         _isAutoBunnyhoppingActive = isAutoBunnyhoppingActive;
+        _isBunnyhopUncapped = isBunnyhopUncapped;
 
         for (int i = 0; i <= MaxPlayers; i++)
         {
@@ -113,16 +119,17 @@ internal sealed class MovementDetector
     public void UpdateConfig(MovementConfig config) => _config = config;
 
     public string Stats() =>
-        $"enabled={_config.Enabled} bhop={StatBhopDetections} nulls={StatNullsDetections} strafe={StatStrafeDetections}";
+        $"enabled={_config.Enabled} bhop={StatBhopDetections} nulls={StatNullsDetections} strafe={StatStrafeDetections} airGain={StatAirGainDetections}";
 
     public void ResetAll()
     {
         StatBhopDetections = 0;
         StatNullsDetections = 0;
         StatStrafeDetections = 0;
+        StatAirGainDetections = 0;
         for (int i = 0; i <= MaxPlayers; i++)
         {
-            _players[i].Reset();
+            _players[i] = new PlayerMovementState();
         }
     }
 
@@ -130,7 +137,7 @@ internal sealed class MovementDetector
     {
         if (slot >= 0 && slot <= MaxPlayers)
         {
-            _players[slot].Reset();
+            _players[slot] = new PlayerMovementState();
         }
     }
 
@@ -144,7 +151,9 @@ internal sealed class MovementDetector
 
     public void OnProcessUsercmds(IPlayer player, List<IUserCmd> cmds, int serverTick)
     {
-        if (!_config.Enabled || !AimbotDetector.IsEligibleHuman(player) || cmds.Count == 0)
+        // The host only calls this with a non-empty batch for a valid player whose pawn is alive;
+        // bots still have to be filtered here.
+        if (!_config.Enabled || !AimbotDetector.IsEligibleHuman(player))
         {
             return;
         }
@@ -155,13 +164,7 @@ internal sealed class MovementDetector
             return;
         }
 
-        var pawn = player.PlayerPawn;
-        if (pawn == null || !pawn.IsValid || pawn.LifeState != 0)
-        {
-            return;
-        }
-
-        string playerName = player.Controller?.PlayerName ?? $"Player#{slot}";
+        var pawn = player.PlayerPawn!;
 
         // Skip movement automation checks if player has high ping, packet loss, choke, or command bursts
         if (_networkSafety != null && _networkSafety.ShouldSkipMovementOrSubtick(slot, 95.0f))
@@ -170,6 +173,11 @@ internal sealed class MovementDetector
         }
 
         bool isAirborne = (pawn.Flags & 1u) == 0;
+
+        if (_config.EnableAirGainCheck && pawn.AbsOrigin is { } origin)
+        {
+            RecordAirGainSample(slot, player, serverTick, !isAirborne, pawn.AbsVelocity, origin.Z);
+        }
 
         bool jumpedThisTick = false;
         Span<(ulong Button, bool Pressed, float When)> nullsBuffer = stackalloc (ulong, bool, float)[32];
@@ -218,7 +226,7 @@ internal sealed class MovementDetector
                 _players[slot].PushSample(cmdNum, b.Viewangles);
                 if (isAirborne)
                 {
-                    EvaluateStrafeOptimization(slot, player, playerName);
+                    EvaluateStrafeOptimization(slot, player);
                 }
             }
 
@@ -230,13 +238,13 @@ internal sealed class MovementDetector
                     var step = b.SubtickMoves.Get(i);
                     nullsBuffer[i] = (step.Button, step.Pressed, step.When);
                 }
-                VerifyAirborneNullsSpan(slot, nullsBuffer.Slice(0, count), player, playerName, cmdNum);
+                VerifyAirborneNullsSpan(slot, nullsBuffer.Slice(0, count), player, cmdNum);
             }
         }
 
         if (_config.EnableBhopCheck)
         {
-            RecordBhopStep(slot, player, playerName, isAirborne, jumpedThisTick);
+            RecordBhopStep(slot, player, isAirborne, jumpedThisTick);
         }
     }
 
@@ -249,23 +257,10 @@ internal sealed class MovementDetector
         if (!_config.AutoDisableOnAutoBunnyhoppingConvar)
             return false;
 
-        if (_isAutoBunnyhoppingActive != null)
-            return _isAutoBunnyhoppingActive();
-
-        if (_core != null)
-        {
-            try
-            {
-                if (_core.ConVar.Find<bool>("sv_autobunnyhopping")?.Value == true)
-                    return true;
-            }
-            catch { }
-        }
-
-        return false;
+        return _isAutoBunnyhoppingActive?.Invoke() == true;
     }
 
-    internal bool RecordBhopStep(int slot, IPlayer? player, string playerName, bool isAirborne, bool jumpedOnLandingTick = false)
+    internal bool RecordBhopStep(int slot, IPlayer? player, bool isAirborne, bool jumpedOnLandingTick = false)
     {
         if (slot < 0 || slot > MaxPlayers || !_config.Enabled || !_config.EnableBhopCheck)
             return false;
@@ -297,7 +292,6 @@ internal sealed class MovementDetector
                             state.ConsecutivePerfBhops = 0;
                             StatBhopDetections++;
                             string details = $"{bhopThreshold} consecutive frame-perfect bunnyhops without ground friction loss.";
-                            _logger?.LogWarning("[AegisAC] [Movement] {Name} {Details}", playerName, details);
                             _onViolation?.Invoke(player, "Bhop", details, _config.Punishment);
                             return true;
                         }
@@ -326,11 +320,109 @@ internal sealed class MovementDetector
 
 
 
+    /// <summary>
+    /// Air gain: horizontal speed gained while airborne, sustained over chained jump arcs. sv_enablebunnyhopping 0
+    /// clamps speed at takeoff, but air-strafe acceleration after the clamp is shared physics, and a script syncing
+    /// yaw and strafe keys every tick pumps back 50-100 u/s per hop. Flags a median gain of +40 u/s at a median peak
+    /// of 300 u/s over 5 chained arcs. Fed once per server tick; a gap or a repeated tick voids the arc in flight.
+    /// </summary>
+    internal bool RecordAirGainSample(int slot, IPlayer? player, int tick, bool onGround, Vector velocity, float z)
+    {
+        if (slot < 0 || slot > MaxPlayers || !_config.Enabled || !_config.EnableAirGainCheck)
+            return false;
+
+        var st = _players[slot];
+        if (tick == st.AirGainLastTick)
+            return false;
+        bool consecutive = tick == st.AirGainLastTick + 1;
+        st.AirGainLastTick = tick;
+        if (!consecutive)
+        {
+            st.ArcInAir = false;
+            st.GroundTicksSinceLand = NoChain;
+            return false;
+        }
+
+        float speed = MathF.Sqrt(velocity.X * velocity.X + velocity.Y * velocity.Y);
+        if (!st.ArcInAir)
+        {
+            if (!onGround && velocity.Z > ArcMinLaunchVz)
+            {
+                st.ArcInAir = true;
+                st.ArcChained = st.GroundTicksSinceLand <= ChainMaxGroundTicks && speed >= ChainMinLaunchSpeed;
+                st.ArcValid = speed < TeleportSpeed;
+                st.ArcLaunchSpeed = st.ArcPeakSpeed = speed;
+                st.ArcZMin = st.ArcZMax = z;
+                st.ArcAirTicks = 1;
+            }
+            else
+            {
+                // Walking keeps counting ground time; falling without an upward launch breaks the chain.
+                st.GroundTicksSinceLand = onGround ? Math.Min(st.GroundTicksSinceLand + 1, NoChain) : NoChain;
+            }
+            return false;
+        }
+
+        if (!onGround)
+        {
+            st.ArcAirTicks++;
+            st.ArcPeakSpeed = MathF.Max(st.ArcPeakSpeed, speed);
+            st.ArcZMin = MathF.Min(st.ArcZMin, z);
+            st.ArcZMax = MathF.Max(st.ArcZMax, z);
+            if (speed >= TeleportSpeed)
+                st.ArcValid = false;
+            return false;
+        }
+
+        // Landed: close the arc. A lone jump waits as the burst starter and joins once the next hop chains onto it.
+        bool shapeOk = st.ArcValid && st.ArcAirTicks is >= ArcMinTicks and <= ArcMaxTicks && st.ArcZMax - st.ArcZMin <= ArcMaxRise;
+        var arc = (tick, st.ArcPeakSpeed - st.ArcLaunchSpeed, st.ArcPeakSpeed);
+        if (shapeOk && st.ArcChained)
+        {
+            if (st.HasPendingStarter)
+                st.Arcs.Add(st.PendingStarter);
+            st.HasPendingStarter = false;
+            st.Arcs.Add(arc);
+        }
+        else
+        {
+            st.HasPendingStarter = shapeOk && st.ArcLaunchSpeed >= ChainMinLaunchSpeed;
+            st.PendingStarter = arc;
+        }
+        st.ArcInAir = false;
+        st.GroundTicksSinceLand = 0;
+
+        while (st.Arcs.Count > 0 && tick - st.Arcs[0].Tick > AirGainWindowTicks)
+            st.Arcs.RemoveAt(0);
+        int n = st.Arcs.Count;
+        if (n < AirGainMinArcs || n > 256)
+            return false;
+
+        Span<float> gains = stackalloc float[n];
+        Span<float> peaks = stackalloc float[n];
+        for (int i = 0; i < n; i++)
+        {
+            gains[i] = st.Arcs[i].Gain;
+            peaks[i] = st.Arcs[i].Peak;
+        }
+        gains.Sort();
+        peaks.Sort();
+        float medianGain = gains[n / 2], medianPeak = peaks[n / 2];
+        if (medianGain < AirGainMedianGain || medianPeak < AirGainMedianPeak || _isBunnyhopUncapped?.Invoke() == true)
+            return false;
+
+        st.Arcs.Clear();
+        StatAirGainDetections++;
+        string details = $"Gained speed mid-air across {n} chained hops: median +{medianGain:F0} u/s per hop at a median peak of {medianPeak:F0} u/s. " +
+            "Honest chains stay under +40 at 280; this is air-strafe sync at tick rate.";
+        _onViolation?.Invoke(player, "BhopAirGain", details, _config.AirGainPunishment);
+        return true;
+    }
+
     internal bool VerifyAirborneNullsSpan(
         int slot,
         ReadOnlySpan<(ulong Button, bool Pressed, float When)> steps,
         IPlayer? player = null,
-        string playerName = "TestPlayer",
         int commandNumber = -1)
     {
         if (slot < 0 || slot > MaxPlayers || !_config.Enabled || !_config.EnableNullsCheck)
@@ -364,7 +456,6 @@ internal sealed class MovementDetector
                             state.ConsecutivePerfectNulls = 0;
                             StatNullsDetections++;
                             string details = $"Nulls / Snap-Tap: {streak} consecutive airborne opposite-direction switches with 0.00ms underlap.";
-                            _logger?.LogWarning("[AegisAC] [Movement] {Name} {Details}", playerName, details);
                             _onViolation?.Invoke(player, "Nulls", details, _config.Punishment);
                             return true;
                         }
@@ -384,7 +475,7 @@ internal sealed class MovementDetector
     /// Detects airborne auto-strafe / strafe optimizer yaw-acceleration symmetry.
     /// Ported from strafe optimization analysis.
     /// </summary>
-    internal bool EvaluateStrafeOptimization(int slot, IPlayer? player, string playerName)
+    internal bool EvaluateStrafeOptimization(int slot, IPlayer? player)
     {
         if (slot < 0 || slot > MaxPlayers || !_config.Enabled || !_config.EnableAutoStrafeCheck)
             return false;
@@ -456,7 +547,6 @@ internal sealed class MovementDetector
             state.YawAccelPercent = 0f;
             StatStrafeDetections++;
             string details = $"AutoStrafe (Strafe Optimizer): airborne yaw acceleration matched mechanical symmetry ({scorePct:F1}% > 90.0%).";
-            _logger?.LogWarning("[AegisAC] [Movement] {Name} {Details}", playerName, details);
             _onViolation?.Invoke(player, "AutoStrafe", details, _config.Punishment);
             return true;
         }

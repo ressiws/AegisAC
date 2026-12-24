@@ -30,12 +30,9 @@ public static class IncidentDumper
 			try
 			{
 				string targetDir = string.IsNullOrWhiteSpace(directory) ? "logs/aegisac/incidents" : directory;
-				if (!Directory.Exists(targetDir))
-				{
-					Directory.CreateDirectory(targetDir);
-				}
+				Directory.CreateDirectory(targetDir);
 
-				string fileName = $"{steamId}_{serverTick}_{DateTime.UtcNow:yyyyMMdd_HHmmss}.json";
+				string fileName = $"{steamId}_{serverTick}_{DateTime.UtcNow:yyyyMMdd_HHmmss}_{Guid.NewGuid():N}.json";
 				string fullPath = Path.Combine(targetDir, fileName);
 
 				var payload = new

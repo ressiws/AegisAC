@@ -173,13 +173,13 @@ AegisAC is structured into **3 distinct categories** comprising **10 dedicated s
 
 | Category | Module (`src/Modules/`) | Config Section | Status Command | Primary Detections / Actions |
 | :--- | :--- | :--- | :--- | :--- |
-| **🎯 I. Aim & Trajectory** | [`Aimbot.cs`](src/Modules/Aimbot.cs) | `Aimbot` | `aimbot_status` | `AIMBOT` (Snap, Smooth, Laser), `RCS_MACRO`, `INHUMAN_ACCURACY`, `IRREGULAR_BEHAVIOR`, `DOUBLETAP` |
-| **🎯 I. Aim & Trajectory** | [`SilentAim.cs`](src/Modules/SilentAim.cs) | `SilentAim` | `silentaim_status` | `SILENT_AIM` (Sub-Tick Desync + Geodesic Path Filter), `SNAP_RETURN` |
+| **🎯 I. Aim & Trajectory** | [`Aimbot.cs`](src/Modules/Aimbot.cs) | `Aimbot` | `aimbot_status` | `AIMBOT` (Snap, Smooth, Laser), `RCS_MACRO`, `INHUMAN_ACCURACY`, `IRREGULAR_BEHAVIOR`, `DOUBLETAP`, `BONE_LOCK`, `HEAD_SNAP`, `BLIND_HS_BURST` |
+| **🎯 I. Aim & Trajectory** | [`SilentAim.cs`](src/Modules/SilentAim.cs) | `SilentAim` | `silentaim_status` | `SILENT_AIM` (Sub-Tick Desync + Geodesic Path Filter), `SNAP_RETURN`, `SILENT_AIM_VIEW_OFF`, `SILENT_AIM_FAR_HS` |
 | **⚡ II. Reaction & Tracking** | [`Triggerbot.cs`](src/Modules/Triggerbot.cs) | `Triggerbot` | `triggerbot_status` | `TRIGGERBOT` (`TargetDriven` & `AimDriven` + Variance), `SYNTHETIC_INPUT` |
 | **⚡ II. Reaction & Tracking** | [`Aimlock.cs`](src/Modules/Aimlock.cs) | `Aimlock` | `aimlock_status` | `AIMLOCK` (Wall-Occluded 64-Tick Hull Adherence) |
 | **⚡ II. Reaction & Tracking** | [`AntiWallHack.cs`](src/Modules/AntiWallHack.cs) | `AntiWallHack` | `awh_status` | **Server-Side Entity Occlusion (Fog of War)**: Suppresses network packets for occluded enemies & weapons |
 | **🛡️ III. Protocol & Integrity** | [`AntiAim.cs`](src/Modules/AntiAim.cs) | `AntiAim` | `antiaim_status` | `ANTI_UNTRUSTED` (pitch/roll/finite), `Spinbot` (3-tier rate), `Yaw Jitter Anti-Aim` |
-| **🛡️ III. Protocol & Integrity** | [`Movement.cs`](src/Modules/Movement.cs) | `Movement` | `movement_status` | `Bhop` (consecutive frame-perfect landings), `Nulls` (SOCD / Snap-Tap 0.00ms switch), `AutoStrafe` |
+| **🛡️ III. Protocol & Integrity** | [`Movement.cs`](src/Modules/Movement.cs) | `Movement` | `movement_status` | `Bhop` (consecutive frame-perfect landings), `Nulls` (SOCD / Snap-Tap 0.00ms switch), `AutoStrafe`, `BhopAirGain` |
 | **🛡️ III. Protocol & Integrity** | [`Exploits.cs`](src/Modules/Exploits.cs) | `Exploits` | `exploits_status` | `Subtick Tamper` (non-monotonic timestamps), `Desubtick`, `Invalid Input` bits, `NameChanger` |
 | **🛡️ III. Protocol & Integrity** | [`DllInjection.cs`](src/Modules/DllInjection.cs) | `DllInjection` | `dllinjection_status` | `DLL Injection` (117 Blacklisted Client Game Event Subscriptions) |
 | **🛡️ III. Protocol & Integrity** | [`CVarScanner.cs`](src/Modules/CVarScanner.cs) | `CVarScanner` | `cvar_status` | `CVar Manipulation` (`sv_cheats`, `r_drawothermodels`, `mat_wireframe`, `host_timescale`, `fog_enable`, etc.) |
@@ -219,6 +219,15 @@ The Aimbot detector inspects user commands, view angles, weapon fire correlation
 5. **Rapid-Fire / Doubletap Detection (`DOUBLETAP`)**
    - **How it works:** Verifies consecutive `weapon_fire` tick intervals against theoretical minimum weapon cycle times per weapon, gated by `NetworkSafetyMonitor` to ignore packet-burst artifacts.
 
+6. **Head-Centre Bone-Lock (`BONE_LOCK`)**
+   - **How it works:** Measures every first-of-burst shot on an enemy (≤5° from the body, ≥64u away) against that enemy's head centre. Human aim scatters 1–2° around the head; a computed angle lands within `0.05°`. Three such locks in 20 minutes flag, and a lock only counts again after the aim has left it by `2°`, so one held angle tapped repeatedly is one lock. Own punishment key (`BoneLockPunishment`, default `None`).
+
+7. **One-Tick Head Snap (`HEAD_SNAP`)**
+   - **How it works:** On every shot, mid-spray included (where spray aimbots pull a single bullet onto the head), the view must be `≥5°` off the enemy's head one tick before and within `0.05°` of its centre at the shot. A flick can cross that angle in a tick, but it lands on the 1–2° human scatter, not on the centre. Two in 20 minutes flag. Own punishment key (`HeadSnapPunishment`, default `None`).
+
+8. **Blind Headshot Burst (`BLIND_HS_BURST`)**
+   - **How it works:** Polls each pawn's engine spotted state (`EntitySpottedState.SpottedByMask`, ~20 Hz) to remember when each player last had each enemy spotted. Headshot kills on 4 different enemies inside 15 seconds, none of whom the killer had spotted in the previous 30 seconds, flag: sound places one enemy and a callout maybe two, four unseen one-taps is wallhack plus aim. Own punishment key (`BlindHeadshotBurstPunishment`, default `None`).
+
 </details>
 
 <details open>
@@ -236,6 +245,9 @@ Dedicated module separating sub-tick angle desynchronization and post-shot snap-
 
 2. **Post-Shot Snap-Return (`SNAP_RETURN`)**
    - **How it works:** Detects 1-tick silent aimbots that jump onto a target on the shot command (`SnapReturnMinimumAngle >= 6.0°`) and immediately return to the prior camera trajectory on the subsequent command (`SnapReturnMaximumSurroundingAngle < 3.5°`).
+
+3. **Silent Aim by Damage (`SILENT_AIM_VIEW_OFF`, `SILENT_AIM_FAR_HS`)**
+   - **How it works:** When a first-of-burst bullet hurts an enemy, measures the camera's error to every position that enemy held in the 250 ms lag-compensation window and keeps the smallest, so an honest laggy shot matches its rewound position. Three hits in 20 minutes with the camera `≥10°` off flag `SILENT_AIM_VIEW_OFF` (this also catches spin-silent aim, which the sub-tick check's camera-step gate lets through). Precision-weapon head hits at `≥700u` with the camera `≥4°` off on 2 different enemies in one map flag `SILENT_AIM_FAR_HS`. Shotguns, taser and unstable connections are skipped. Own punishment key (`ViewOffHitPunishment`, default `None`).
 
 </details>
 
@@ -347,6 +359,8 @@ Specialized detection for bunnyhop macros/scripts, Snap-Tap / airborne Nulls, an
    - **How it works:** Analyzes opposite horizontal directional transitions (`IN_MOVELEFT` $\leftrightarrow$ `IN_MOVERIGHT`). Detects automated hardware/software SOCD cancellations where opposite-direction switches occur at instantaneous `0.00ms` latency without release overlap over consecutive airborne strafes (`NullsStreakThreshold = 64`).
 3. **AutoStrafe & Strafe Optimizer Detection (`AutoStrafe`)**
    - **How it works:** Correlates viewangle yaw acceleration against airborne lateral velocity gains to detect mathematical strafe synchronization exceeding human coordination limits (`YawAccelPercent > 90%`).
+4. **Bhop Air Gain (`BhopAirGain`)**
+   - **How it works:** `sv_enablebunnyhopping 0` clamps speed at takeoff, but a script syncing yaw and strafe keys every tick wins it back in the air. Measures the speed gained on each jump-shaped arc (upward launch, 0.3–1.2 s, ≤120u high) chained within 0.22 s of the last landing, and flags a median gain of `+40 u/s` at a median peak of `300 u/s` over 5 chained arcs (honest chains stay under `+40` at `280`). Skipped while `sv_autobunnyhopping` or `sv_enablebunnyhopping` is 1. Own punishment key (`AirGainPunishment`, default `None`).
 
 </details>
 
@@ -500,14 +514,12 @@ AegisAC configurations are stored in `addons/swiftlys2/configs/plugins/AegisAC/c
     "Aimbot": {
       "Enabled": true,
       "Punishment": "None",
-      "TeammatesAreEnemies": false,
       "SnapAngleThreshold": 26.0,
       "SmoothMinimumMovement": 12.0,
       "LowFovSmoothMinimumMovement": 3.5,
       "SmoothMinimumPathEfficiency": 0.96,
       "EnableSilentAim": true,
-      "EnableDoubletap": true,
-      "EnableAntiAim": true
+      "EnableDoubletap": true
     },
 
     // 2. Dedicated Silent Aim & Post-Shot Snap-Return module
@@ -525,8 +537,7 @@ AegisAC configurations are stored in `addons/swiftlys2/configs/plugins/AegisAC/c
       "Punishment": "None",
       "EvidenceThreshold": 4,
       "MaxReactionTimeMs": 90.0,
-      "EnableNativeTrace": true,
-      "EnableSmokeCheck": true
+      "EnableNativeTrace": true
     },
 
     // 4. Aimlock (Wall-Occluded Tracking) module
@@ -603,7 +614,7 @@ AegisAC configurations are stored in `addons/swiftlys2/configs/plugins/AegisAC/c
       "ShadowMode": false,
       "CornerPrediction": true,
       "CornerPredictionSeconds": 0.12,
-      "VisibleGraceTicks": 12,
+      "VisibleGraceTicks": 48,
       "MaxTracesPerTick": 2048
     },
 
@@ -647,7 +658,7 @@ All commands can be executed via the server console or in-game by authorized adm
 | Command | Aliases | Permission | Description |
 | :--- | :--- | :--- | :--- |
 | `aegis_reload` | `aegisreload` | `@css/root` | Reloads `config.jsonc` dynamically across all 10 modules without restarting the server. |
-| `aegis_status` | `aegisstatus` | `@css/root` | Prints a unified real-time telemetry summary of all 10 detection modules (`Debug: true`). |
+| `aegis_status [module]` | `aegisstatus` | `@css/root` | Prints a unified real-time telemetry summary of all 10 detection modules, or one module (`aimbot`, `silentaim`, `triggerbot`, `aimlock`, `antiaim`, `movement`, `exploits`, `dllinjection`, `cvar`, `awh`). The `*_status` commands below are shortcuts for the same output (`Debug: true`). |
 | `aegis_suspects` | — | `@css/root` | Prints active suspects tracked in the Conviction Engine (decayed score, threshold, and module breakdown). |
 | `aimbot_status` | — | `@css/root` | Prints real-time `AimbotDetector` statistics, command correlation, and buffers (`Debug: true`). |
 | `silentaim_status` | — | `@css/root` | Prints real-time `SilentAimDetector` sub-tick and snap-return counters (`Debug: true`). |
@@ -795,4 +806,5 @@ This project is licensed under the **[GNU Affero General Public License v3.0 (AG
 AegisAC is derived from and builds upon foundational work by the open-source Counter-Strike 2 development community:
 - **[CS2AC Legacy](https://github.com/karola3vax/CS2AC)** by **karola3vax** (AGPL-3.0): Core Aimbot, Aimlock, and Triggerbot state machine architectures.
 - **[CS2KZ](https://github.com/Source2ZE/CS2KZ)** (AGPL-3.0): Source 2 AirAccelerate kinematics and aerodynamic air-strafe reference models.
+- **[OSAntiCheat](https://github.com/Pintuzoft/OSAntiCheat)** by **Pintuzoft** (MIT): Thresholds for bone-lock, snap, silent-aim-by-damage, blind headshot burst and bhop air-gain come from OSAntiCheat by Pintuzoft (MIT).
 - **TugaAC / TugaArmy Community**: Collaborative detection heuristics, optical mouse sensor quantization research, and real-world shadow validation.

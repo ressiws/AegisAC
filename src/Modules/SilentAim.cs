@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using SwiftlyS2.Shared.Natives;
 using AegisAC.Configuration;
 
@@ -35,17 +36,32 @@ internal sealed class SilentAimDetector
         float BeforeErrorDegrees,
         float AfterErrorDegrees);
 
+    // Silent aim by damage (thresholds from OSAntiCheat's honest-demo archive): the honest first-bullet tail ends at
+    // 8° of view-to-victim error, and honest far headshots with a precision weapon stay within 3.6° (p99.9).
+    private const float ViewOffDegrees = 10.0f;
+    private const int ViewOffRepeats = 3;
+    private const int ViewOffWindowTicks = 1200 * 64;
+    private const float FarViewOffDegrees = 4.0f;
+    private const float FarMinimumRange = 700.0f;
+    private static readonly HashSet<string> PrecisionWeapons = new(StringComparer.OrdinalIgnoreCase)
+        { "deagle", "revolver", "hkp2000", "usp_silencer", "glock", "awp", "ssg08", "scar20", "g3sg1" };
+
     private SilentAimConfig _config;
     private readonly float[] _scores = new float[MaxPlayers + 1];
+    private readonly List<int>[] _viewOffHits = new List<int>[MaxPlayers + 1];
+    private readonly ulong[] _farHeadVictims = new ulong[MaxPlayers + 1]; // per map: victims hit far in the head off-view
 
     public long StatSubtickEvaluations { get; private set; }
     public long StatSubtickTriggers { get; private set; }
     public long StatSnapReturnEvaluations { get; private set; }
     public long StatSnapReturnTriggers { get; private set; }
+    public long StatViewOffEvaluations { get; private set; }
+    public long StatViewOffTriggers { get; private set; }
 
     public SilentAimDetector(SilentAimConfig? config = null)
     {
         _config = config ?? new SilentAimConfig();
+        for (int i = 0; i <= MaxPlayers; i++) _viewOffHits[i] = new List<int>(4);
     }
 
     public SilentAimConfig Config => _config;
@@ -55,6 +71,10 @@ internal sealed class SilentAimDetector
     public void Reset()
     {
         Array.Clear(_scores);
+        Array.Clear(_farHeadVictims);
+        foreach (var hits in _viewOffHits) hits.Clear();
+        StatViewOffEvaluations = 0;
+        StatViewOffTriggers = 0;
         StatSubtickEvaluations = 0;
         StatSubtickTriggers = 0;
         StatSnapReturnEvaluations = 0;
@@ -66,13 +86,15 @@ internal sealed class SilentAimDetector
         if (slot >= 0 && slot <= MaxPlayers)
         {
             _scores[slot] = 0f;
+            _farHeadVictims[slot] = 0;
+            _viewOffHits[slot].Clear();
         }
     }
 
     public float GetScore(int slot) => slot >= 0 && slot <= MaxPlayers ? _scores[slot] : 0f;
 
     public string Stats() =>
-        $"enabled={_config.Enabled} subtickEvals={StatSubtickEvaluations} subtickHits={StatSubtickTriggers} snapReturnEvals={StatSnapReturnEvaluations} snapReturnHits={StatSnapReturnTriggers}";
+        $"enabled={_config.Enabled} subtickEvals={StatSubtickEvaluations} subtickHits={StatSubtickTriggers} snapReturnEvals={StatSnapReturnEvaluations} snapReturnHits={StatSnapReturnTriggers} viewOffEvals={StatViewOffEvaluations} viewOffHits={StatViewOffTriggers}";
 
     /// <summary>
     /// Evaluates sub-tick Silent Aim divergence between base viewangles and attack history angles.
@@ -168,6 +190,42 @@ internal sealed class SilentAimDetector
             BaseErrorDegrees: baseError,
             AttackErrorDegrees: attackError,
             AccumulatedScore: _scores[attackerId]);
+    }
+
+    /// <summary>
+    /// Silent aim by damage: a first-of-burst bullet hurt the victim while the camera pointed
+    /// <paramref name="viewError"/> degrees from every position the victim held in the lag-compensation window.
+    /// SILENT_AIM_VIEW_OFF: 3 such hits ≥10° off in 20 minutes. SILENT_AIM_FAR_HS: precision-weapon head hits at
+    /// ≥700u with the view ≥4° off on 2 different victims this map. Returns null when nothing triggered.
+    /// </summary>
+    public (string Detection, string Evidence)? EvaluateViewOffHit(int attackerId, int victimId, float viewError, float distance, string weapon, bool headHit, int tick)
+    {
+        if (!_config.Enabled || !_config.EnableViewOffHit || attackerId < 0 || attackerId > MaxPlayers || !float.IsFinite(viewError))
+            return null;
+
+        StatViewOffEvaluations++;
+
+        if (headHit && distance >= FarMinimumRange && viewError >= FarViewOffDegrees && PrecisionWeapons.Contains(weapon)
+            && victimId is >= 0 and < 64 && (_farHeadVictims[attackerId] & (1UL << victimId)) == 0)
+        {
+            _farHeadVictims[attackerId] |= 1UL << victimId;
+            int victims = System.Numerics.BitOperations.PopCount(_farHeadVictims[attackerId]);
+            if (victims >= 2)
+            {
+                StatViewOffTriggers++;
+                return ("SILENT_AIM_FAR_HS",
+                    $"{victims} different enemies hit in the head at ≥{FarMinimumRange:F0}u with a precision weapon while the view was ≥{FarViewOffDegrees:F0}° off them " +
+                    $"(latest {viewError:F1}° at {distance:F0}u, {weapon}). Honest far headshots stay within 3.6°.");
+            }
+        }
+
+        if (viewError < ViewOffDegrees || !AimbotDetector.RepeatedWithin(_viewOffHits[attackerId], tick, ViewOffWindowTicks, ViewOffRepeats))
+            return null;
+
+        StatViewOffTriggers++;
+        return ("SILENT_AIM_VIEW_OFF",
+            $"{ViewOffRepeats} first-of-burst bullets in 20 min hurt an enemy while the view was ≥{ViewOffDegrees:F0}° off every position he held in the lag-compensation window " +
+            $"(latest {viewError:F1}° at {distance:F0}u, {weapon}). The bullets do not go where the camera points.");
     }
 
     /// <summary>

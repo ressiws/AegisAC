@@ -22,14 +22,18 @@
     "Aimbot": {
       "Enabled": true,
       "Punishment": "None",
-      "TeammatesAreEnemies": false,
       "SnapAngleThreshold": 26.0,
       "SmoothMinimumMovement": 12.0,
       "LowFovSmoothMinimumMovement": 3.5,
       "SmoothMinimumPathEfficiency": 0.96,
       "EnableSilentAim": true,
       "EnableDoubletap": true,
-      "EnableAntiAim": true
+      "EnableBoneLock": true,
+      "BoneLockPunishment": "None",
+      "EnableHeadSnap": true,
+      "HeadSnapPunishment": "None",
+      "EnableBlindHeadshotBurst": true,
+      "BlindHeadshotBurstPunishment": "None"
     },
 
     // Silent Aim & Snap-Return detector module configuration.
@@ -38,7 +42,9 @@
       "Punishment": "None",
       "ScoreThreshold": 10.0,
       "EnableSubtickSilentAim": true,
-      "EnableSnapReturn": true
+      "EnableSnapReturn": true,
+      "EnableViewOffHit": true,
+      "ViewOffHitPunishment": "None"
     },
 
     // Triggerbot detector module configuration.
@@ -47,8 +53,7 @@
       "Punishment": "None",
       "EvidenceThreshold": 4,
       "MaxReactionTimeMs": 90.0,
-      "EnableNativeTrace": true,
-      "EnableSmokeCheck": true
+      "EnableNativeTrace": true
     },
 
     // Aimlock detector module configuration.
@@ -78,7 +83,9 @@
       "BhopStreakThreshold": 10,
       "EnableNullsCheck": true,
       "NullsStreakThreshold": 64,
-      "EnableAutoStrafeCheck": true
+      "EnableAutoStrafeCheck": true,
+      "EnableAirGainCheck": true,
+      "AirGainPunishment": "None"
     },
 
     // Exploits & Input Integrity (Subtick Tamper, Desubtick, Invalid Input, NameChanger) detector configuration.
@@ -126,9 +133,12 @@
       "SmokeRadius": 145.0,
       "CombatReveal": true,
       "CombatRevealDistance": 1000.0,
-      "EnableCulling": true,
-      "VisibleGraceTicks": 12,
-      "MaxTracesPerTick": 2048
+      "EnableCulling": false,
+      "VisibleGraceTicks": 48,
+      "MaxTracesPerTick": 2048,
+      "HideCameras": true,
+      "BlockRadarOfHidden": true,
+      "HiddenSoundMaxDistance": 1200.0
     },
 
     // Incident telemetry & demo proof JSON dump configuration.

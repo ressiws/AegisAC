@@ -51,7 +51,6 @@ Configures snap angle detection, mechanical smoothing, recoil compensation analy
 | :--- | :--- | :--- | :--- |
 | `Enabled` | bool | `true` | Enables or disables the aimbot detection module. |
 | `Punishment` | string / int | `"None"` | Punishment applied on detection (`"None"`, `"Kick"`, `"Ban"`). |
-| `TeammatesAreEnemies` | bool | `false` | Treat teammates as enemies (useful for deathmatch or FFA servers). |
 | `SnapAngleThreshold` | float | `26.0` | Minimum single-tick snap angle in degrees required for convergence detection. |
 | `SmoothMinimumMovement` | float | `12.0` | Minimum angular movement in degrees required for standard smooth aimbot trajectory detection. |
 | `LowFovSmoothMinimumMovement` | float | `3.5` | Minimum angular movement in degrees required for low-FOV smooth aimbot trajectory detection. |
@@ -61,7 +60,12 @@ Configures snap angle detection, mechanical smoothing, recoil compensation analy
 | `EnableIrregularBehaviorCheck` | bool | `true` | Enables irregular combat behavior detection (repeated airborne and far-distance no-scope shots). |
 | `EnableDoubletap` | bool | `true` | Enables doubletap / rapid-fire exploit detection comparing weapon cycle intervals. |
 | `EnableSilentAim` | bool | `true` | Enables sub-tick silent-aim evaluation within the aimbot pipeline. |
-| `EnableAntiAim` | bool | `true` | Enables anti-aim evaluation. |
+| `EnableBoneLock` | bool | `true` | `BONE_LOCK`: 3 first-of-burst shots within 0.05° of an enemy's head centre in 20 minutes, the aim leaving the head (2°) between them. |
+| `BoneLockPunishment` | string / int | `"None"` | Punishment for `BONE_LOCK` (separate from `Punishment`; report only until calibrated). |
+| `EnableHeadSnap` | bool | `true` | `HEAD_SNAP`: 2 shots in 20 minutes going from ≥5° off an enemy's head to within 0.05° of its centre in one tick (mid-spray included). |
+| `HeadSnapPunishment` | string / int | `"None"` | Punishment for `HEAD_SNAP` (separate from `Punishment`; report only until calibrated). |
+| `EnableBlindHeadshotBurst` | bool | `true` | `BLIND_HS_BURST`: headshot kills on 4 different enemies within 15 s, none of whom the killer had spotted (engine spotted state, polled at ~20 Hz) in the previous 30 s or ever this map. |
+| `BlindHeadshotBurstPunishment` | string / int | `"None"` | Punishment for `BLIND_HS_BURST` (separate from `Punishment`; report only until calibrated). |
 
 ### 2. Silent Aim & Snap-Return (`SilentAim`)
 
@@ -76,6 +80,8 @@ Dedicated analysis of sub-tick viewangle desynchronization and post-shot 1-tick 
 | `EnableSnapReturn` | bool | `true` | Enables post-shot snap-return detection for 1-tick snaps returning to prior angles. |
 | `SnapReturnMinimumAngle` | float | `6.0` | Minimum 1-tick snap angle in degrees required for snap-return detection. |
 | `SnapReturnMaximumSurroundingAngle` | float | `3.5` | Maximum angular difference in degrees between pre-shot and post-shot camera angles. |
+| `EnableViewOffHit` | bool | `true` | Silent aim by damage. `SILENT_AIM_VIEW_OFF`: 3 first-of-burst bullets in 20 minutes hurt an enemy while the camera was ≥10° off every position he held in the lag-compensation window (250 ms). `SILENT_AIM_FAR_HS`: precision-weapon (pistols except spray pistols, snipers) head hits at ≥700u with the camera ≥4° off, on 2 different enemies in one map. Shotguns and taser excluded. |
+| `ViewOffHitPunishment` | string / int | `"None"` | Punishment for `SILENT_AIM_VIEW_OFF` and `SILENT_AIM_FAR_HS` (separate from `Punishment`; report only until calibrated). |
 
 ### 3. Triggerbot & Synthetic Input (`Triggerbot`)
 
@@ -88,8 +94,6 @@ Monitors reaction timing on crosshair intersection, synthetic click cadences, an
 | `EvidenceThreshold` | int | `4` | Number of unnatural triggerbot reaction incidents within 5 minutes required to punish. |
 | `MaxReactionTimeMs` | float | `90.0` | Maximum reaction time in milliseconds considered an unnatural reaction. |
 | `EnableNativeTrace` | bool | `true` | Verifies line-of-sight and hitboxes to crosshair targets using server physics raycasts. |
-| `EnableSyntheticInputCheck` | bool | `true` | Enables detection of isolated sub-2-tick synthetic click-release injection patterns. |
-| `EnableSmokeCheck` | bool | `true` | Excludes shots fired through active smoke volumes from reaction scoring. |
 
 ### 4. Aimlock (`Aimlock`)
 
@@ -130,6 +134,8 @@ Detects frame-perfect bunnyhopping, opposite-direction nulls / snap-tap (SOCD), 
 | `EnableNullsCheck` | bool | `true` | Enables airborne Nulls / Snap-Tap (SOCD) opposite-direction switch detection. |
 | `NullsStreakThreshold` | int | `64` | Consecutive airborne 0.00ms opposite-direction strafe switches (A <-> D) to flag. |
 | `EnableAutoStrafeCheck` | bool | `true` | Enables airborne mechanical strafe symmetry detection. |
+| `EnableAirGainCheck` | bool | `true` | `BhopAirGain`: speed gained mid-air over 5 chained jump arcs, median +40 u/s per hop at a median peak of 300 u/s. Skipped while `sv_autobunnyhopping` or `sv_enablebunnyhopping` is 1. |
+| `AirGainPunishment` | string / int | `"None"` | Punishment for `BhopAirGain` (separate from `Punishment`; report only until calibrated). |
 
 ### 7. Exploits & Input Integrity (`Exploits`)
 
@@ -194,10 +200,13 @@ Controls server-side network entity transmission (`CheckTransmit`), withholding 
 | `SmokeRadius` | float | `145.0` | Radius in units of smoke grenade occlusion spheres. |
 | `CombatReveal` | bool | `true` | Immediately reveals shooting enemies within audible distance. |
 | `CombatRevealDistance` | float | `1000.0` | Maximum audible reveal distance in units for weapon gunfire. |
-| `EnableCulling` | bool | `true` | Enables back-angle FOV and distance culling to conserve raycast budgets. |
+| `EnableCulling` | bool | `false` | Back-angle FOV and distance culling to conserve raycast budgets. Causes pop-in after fast turns. |
 | `TransmitCVarMode` | string | `"1"` | `sv_enable_donttransmit` mode: `"1"` (explicit deletion), `"0"` (dormancy), or `"preserve"`. |
-| `VisibleGraceTicks` | int | `12` | Number of ticks an enemy remains visible after breaking line of sight to prevent flickering. |
+| `VisibleGraceTicks` | int | `48` | Number of ticks an enemy remains visible after breaking line of sight to prevent flickering. |
 | `MaxTracesPerTick` | int | `2048` | Maximum number of physics ray traces permitted per server tick. |
+| `HideCameras` | bool | `true` | Never sends a player's spectator camera to other players. The camera sits on whoever it follows, so it leaked hidden enemies; it is also what cheat spectator lists read. |
+| `BlockRadarOfHidden` | bool | `true` | Drops a player's radar update when it carries an enemy hidden from him. |
+| `HiddenSoundMaxDistance` | float | `1200.0` | Sounds of an enemy hidden from a player reach that player only within this distance (0 = off). Gunshots are not affected. |
 
 ---
 
@@ -256,7 +265,6 @@ Sends private in-game chat messages directly to online administrators when a pla
     "Aimbot": {
       "Enabled": true,
       "Punishment": "None",
-      "TeammatesAreEnemies": false,
       "SnapAngleThreshold": 26.0,
       "SmoothMinimumMovement": 12.0,
       "LowFovSmoothMinimumMovement": 3.5,
@@ -266,7 +274,12 @@ Sends private in-game chat messages directly to online administrators when a pla
       "EnableIrregularBehaviorCheck": true,
       "EnableDoubletap": true,
       "EnableSilentAim": true,
-      "EnableAntiAim": true
+      "EnableBoneLock": true,
+      "BoneLockPunishment": "None",
+      "EnableHeadSnap": true,
+      "HeadSnapPunishment": "None",
+      "EnableBlindHeadshotBurst": true,
+      "BlindHeadshotBurstPunishment": "None"
     },
 
     "SilentAim": {
@@ -276,7 +289,9 @@ Sends private in-game chat messages directly to online administrators when a pla
       "EnableSubtickSilentAim": true,
       "EnableSnapReturn": true,
       "SnapReturnMinimumAngle": 6.0,
-      "SnapReturnMaximumSurroundingAngle": 3.5
+      "SnapReturnMaximumSurroundingAngle": 3.5,
+      "EnableViewOffHit": true,
+      "ViewOffHitPunishment": "None"
     },
 
     "Triggerbot": {
@@ -284,9 +299,7 @@ Sends private in-game chat messages directly to online administrators when a pla
       "Punishment": "None",
       "EvidenceThreshold": 4,
       "MaxReactionTimeMs": 90.0,
-      "EnableNativeTrace": true,
-      "EnableSyntheticInputCheck": true,
-      "EnableSmokeCheck": true
+      "EnableNativeTrace": true
     },
 
     "Aimlock": {
@@ -314,7 +327,9 @@ Sends private in-game chat messages directly to online administrators when a pla
       "BhopStreakThreshold": 10,
       "EnableNullsCheck": true,
       "NullsStreakThreshold": 64,
-      "EnableAutoStrafeCheck": true
+      "EnableAutoStrafeCheck": true,
+      "EnableAirGainCheck": true,
+      "AirGainPunishment": "None"
     },
 
     "Exploits": {
@@ -363,10 +378,13 @@ Sends private in-game chat messages directly to online administrators when a pla
       "SmokeRadius": 145.0,
       "CombatReveal": true,
       "CombatRevealDistance": 1000.0,
-      "EnableCulling": true,
+      "EnableCulling": false,
       "TransmitCVarMode": "1",
-      "VisibleGraceTicks": 12,
-      "MaxTracesPerTick": 2048
+      "VisibleGraceTicks": 48,
+      "MaxTracesPerTick": 2048,
+      "HideCameras": true,
+      "BlockRadarOfHidden": true,
+      "HiddenSoundMaxDistance": 1200.0
     },
 
     "Conviction": {

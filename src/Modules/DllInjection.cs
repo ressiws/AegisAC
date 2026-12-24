@@ -1,6 +1,4 @@
 using System;
-using System.Text;
-using Microsoft.Extensions.Logging;
 using SwiftlyS2.Shared;
 using SwiftlyS2.Shared.Players;
 using AegisAC.Configuration;
@@ -133,7 +131,6 @@ internal sealed class DllInjectionDetector
     ];
 
     private readonly ISwiftlyCore? _core;
-    private readonly ILogger? _logger;
     private DllInjectionConfig _config;
     private readonly Action<IPlayer?, string, string, PunishmentType>? _onViolation;
     private readonly DateTime[] _nextScanTimes = new DateTime[MaxPlayers + 1];
@@ -144,31 +141,12 @@ internal sealed class DllInjectionDetector
 
     public DllInjectionDetector(
         ISwiftlyCore? core,
-        ILogger? logger,
         DllInjectionConfig config,
         Action<IPlayer?, string, string, PunishmentType>? onViolation = null)
     {
         _core = core;
-        _logger = logger;
         _config = config;
         _onViolation = onViolation;
-    }
-
-    public DllInjectionDetector(
-        ISwiftlyCore? core,
-        ILogger? logger,
-        AimbotConfig legacyConfig,
-        Action<IPlayer?, string, string, PunishmentType>? onViolation = null)
-        : this(
-            core,
-            logger,
-            new DllInjectionConfig
-            {
-                Enabled = legacyConfig.Enabled,
-                Punishment = legacyConfig.Punishment
-            },
-            onViolation)
-    {
     }
 
     public void UpdateConfig(DllInjectionConfig config) => _config = config;
@@ -204,40 +182,16 @@ internal sealed class DllInjectionDetector
             return;
         }
 
-        DateTime now = DateTime.UtcNow;
-        double initialDelay = Math.Max(1.0, _config.InitialScanDelaySeconds);
-        double interval = Math.Max(10.0, _config.ScanIntervalSeconds);
-
-        for (int slot = 0; slot < MaxPlayers; slot++)
+        var player = Utils.NextDueForScan(_core, _nextScanTimes, Math.Max(1.0, _config.InitialScanDelaySeconds), Math.Max(10.0, _config.ScanIntervalSeconds));
+        if (player != null)
         {
-            var player = _core.PlayerManager.GetPlayer(slot);
-            if (player == null || !AimbotDetector.IsEligibleHuman(player))
-            {
-                continue;
-            }
-
-            if (_nextScanTimes[slot] == DateTime.MinValue)
-            {
-                _nextScanTimes[slot] = now.AddSeconds(initialDelay);
-                continue;
-            }
-
-            if (now < _nextScanTimes[slot])
-            {
-                continue;
-            }
-
-            _nextScanTimes[slot] = now.AddSeconds(interval);
-            string playerName = player.Controller?.PlayerName ?? $"Player#{slot}";
-            ScanClientEventSubscriptions(slot, player, playerName, _core.GameEvent.IsListeningToEvent);
-            break; // Scan at most 1 player per frame (zero tick-time spike)
+            ScanClientEventSubscriptions(player.PlayerID, player, _core.GameEvent.IsListeningToEvent);
         }
     }
 
     internal bool ScanClientEventSubscriptions(
         int slot,
         IPlayer? player,
-        string playerName,
         Func<int, string, bool> isListeningToEvent)
     {
         if (!_config.Enabled || !ValidSlot(slot))
@@ -246,36 +200,18 @@ internal sealed class DllInjectionDetector
         }
 
         StatScansCompleted++;
-        int matchCount = 0;
-        StringBuilder? matches = null;
-
-        for (int i = 0; i < BlacklistedClientEvents.Length; i++)
-        {
-            string ev = BlacklistedClientEvents[i];
-            if (!isListeningToEvent(slot, ev))
-            {
-                continue;
-            }
-
-            matchCount++;
-            matches ??= new StringBuilder(128);
-            if (matches.Length > 0 && matches.Length <= 700)
-            {
-                matches.Append(", ");
-            }
-            if (matches.Length <= 700)
-            {
-                matches.Append(ev);
-                if (matches.Length > 700)
-                {
-                    matches.Append(", ...");
-                }
-            }
-        }
-
-        if (matchCount == 0 || matches == null)
+        var matched = Array.FindAll(BlacklistedClientEvents, ev => isListeningToEvent(slot, ev));
+        if (matched.Length == 0)
         {
             return false;
+        }
+
+        // Cap the evidence text: stop at the first event that crosses 700 characters.
+        string matches = string.Join(", ", matched);
+        if (matches.Length > 700)
+        {
+            int cut = matches.IndexOf(", ", 699, StringComparison.Ordinal);
+            matches = (cut < 0 ? matches : matches[..cut]) + ", ...";
         }
 
         if (_flaggedThisSession[slot])
@@ -285,8 +221,7 @@ internal sealed class DllInjectionDetector
 
         _flaggedThisSession[slot] = true;
         StatDetections++;
-        string details = $"DLL Injection: client listening for {matchCount} blacklisted game event(s) associated with injected cheats ({matches}).";
-        _logger?.LogWarning("[AegisAC] [DllInjection] {Name} {Details}", playerName, details);
+        string details = $"DLL Injection: client listening for {matched.Length} blacklisted game event(s) associated with injected cheats ({matches}).";
         _onViolation?.Invoke(player, "DLL Injection", details, _config.Punishment);
         return true;
     }

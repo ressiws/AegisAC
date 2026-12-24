@@ -41,7 +41,6 @@ internal sealed class AimCommand
 	public bool HasAttackAngles;
 	public float SubtickPitchTravel;
 	public float SubtickYawTravel;
-	public bool SubtickAnglesValid;
 	public Vector EyePosition;
 	public bool EyePositionValid;
 	public bool Airborne;
@@ -56,12 +55,12 @@ internal sealed class ShotRecord
 	public required AimCommand Command { get; init; }
 	public required int FireTick { get; init; }
 	public required string Weapon { get; init; }
+	public bool FirstOfBurst { get; init; }
 
 	public int VictimId { get; set; } = -1;
 	public bool HurtSeen { get; set; }
 	public bool AccuracyCounted { get; set; }
 	public bool AccuracyHitCounted { get; set; }
-	public bool IrregularCounted { get; set; }
 	public HashSet<int> EvaluatedVictims { get; } = new();
 }
 
@@ -100,7 +99,6 @@ internal struct TrackedPosition
 	public bool Airborne;
 	public bool Scoped;
 	public int PingMs;
-	public float InterpTicks;
 }
 
 internal sealed class PositionFrame
@@ -114,8 +112,7 @@ internal enum EvidenceType
 	Convergence,
 	SnapReturn,
 	SmoothConvergence,
-	SilentAim,
-	Doubletap
+	SilentAim
 }
 
 internal readonly record struct AimbotIncident(
@@ -123,8 +120,7 @@ internal readonly record struct AimbotIncident(
 	EvidenceType Type,
 	float Movement,
 	float Before,
-	float After,
-	float Weight = 1.0f);
+	float After);
 
 internal sealed class PlayerState
 {
@@ -134,21 +130,15 @@ internal sealed class PlayerState
 	public int LastCountedIncidentCommand;
 	public bool Pending;
 	public bool HasCountedIncident;
-	public int LastIdx;
-	public int LastHistCount;
-	public bool LastHasVA;
 	public readonly List<AimbotIncident> SnapEvidence = new();
 	public readonly List<AimbotIncident> SmoothEvidence = new();
 	public readonly List<AimbotIncident> SilentEvidence = new();
 	public readonly List<ShotRecord> Shots = new();
 
 	public FireBulletsSample LastFireBullets;
-	public float SilentAimScore;
 	public int LastWeaponFireTick = -1;
 	public string LastWeaponFireName = string.Empty;
 	public float DoubletapScore;
-	public DateTime LastUntrustedAlertTime = DateTime.MinValue;
-	public int UntrustedAngleCount;
 	public DateTime LastDoubletapAlertTime = DateTime.MinValue;
 
 	// RCS / No-Recoil spray pattern state (Vanguard RECOIL_THRESHOLD & PATTERN_VARIANCE < 8.157%)
@@ -166,6 +156,17 @@ internal sealed class PlayerState
 	// Inhuman Accuracy (PREDICTION_THRESHOLD > 95% accuracy across >= 35 aimed shots at >= 100u)
 	public readonly List<AccuracySample> AccuracyHistory = new();
 	public DateTime LastAccuracyAlertTime = DateTime.MinValue;
+
+	// Head-centre precision (bone-lock): last counted lock, and whether the aim has left it since
+	public int LastFireTick = -1;
+	public int BoneLockCommand = -1;
+	public QAngle BoneLockAngles;
+	public bool BoneLockDeparted;
+	public readonly List<int> BoneLockTicks = new(4);
+	public readonly List<int> HeadSnapTicks = new(4);
+
+	// Headshot kills on enemies the killer had not spotted for 30 s (blind headshot burst)
+	public readonly List<(int Tick, int Victim)> BlindHeadshots = new(8);
 }
 
 internal sealed class AimbotDetector
@@ -178,27 +179,20 @@ internal sealed class AimbotDetector
 
 	public long StatStored, StatSkipDup, StatSkipNoBase, StatSkipNoViewangles, StatSkipNonFinite;
 
-	public string LastFireDiag = "n/a";
-
-	public string LastSetupMissDiag = "n/a";
-
-	public long StatAgeLtNeg1, StatAgeEqNeg1, StatAgeEq0, StatAgeEq1, StatAgeGt1, StatAgeNoSim, StatAgeNone;
-
 	public string Stats() =>
 	$"usercmds={StatUsercmds} shotCmds={StatShotCmds} stored={StatStored} skipDup={StatSkipDup} skipNoBase={StatSkipNoBase} skipNoVA={StatSkipNoViewangles} skipNonFinite={StatSkipNonFinite} setupMoves={StatSetupMoves} setupMiss={StatSetupMiss} frames={StatFrames} " +
 	$"weaponFire={StatWeaponFires} fireMatched={StatFireMatched} fireNoMatch={StatFireNoMatch} " +
-	$"hurts={StatHurts} hurtsNoMatch={StatHurtNoMatch} matched={StatMatched} evaluations={StatEvaluations} detections={StatDetections} lastFire=[{LastFireDiag}] lastSetupMiss=[{LastSetupMissDiag}] " +
-	$"ageHist=[lt-1:{StatAgeLtNeg1} -1:{StatAgeEqNeg1} 0:{StatAgeEq0} 1:{StatAgeEq1} gt1:{StatAgeGt1} noSim:{StatAgeNoSim} none:{StatAgeNone}]";
+	$"hurts={StatHurts} hurtsNoMatch={StatHurtNoMatch} matched={StatMatched} evaluations={StatEvaluations} detections={StatDetections}";
 
 	private const int CommandHistorySize = 128;
 	private const int PositionHistoryLimit = 128;
 	private const int TickRate = 64;
+	private const float InterpTicks = 2.0f; // Aimlock's estimator uses 1 tick on purpose; do not merge them.
 	private const int SnapWindowTicks = (int)(TickRate * 0.5f);
 	private const int MaxClientTickGap = 2;
 	private const float MinimumDistance = 100.0f;
 	private const int SnapDetectionThreshold = 3;
 	private const int SmoothDetectionThreshold = 3;
-	private const float SilentAimScoreThreshold = 10.0f;
 	private const float DoubletapScoreThreshold = 6.0f;
 	private const float TeleportDistance = 128.0f;
 	private static readonly TimeSpan EvidenceWindow = TimeSpan.FromMinutes(5);
@@ -209,12 +203,45 @@ internal sealed class AimbotDetector
 	private const float SmoothRelativeStep = 0.08f;
 	private const int SmoothMinimumSteps = 3;
 
-	private static readonly HashSet<string> BallisticWeapons = new(StringComparer.OrdinalIgnoreCase)
+	// Head-centre precision thresholds from OSAntiCheat (Pintuzoft, MIT), measured on its honest-demo archive:
+	// no honest shot sequence repeats a ≤0.05° head-centre landing, while a raw aimbot does it on every lock.
+	private const float HeadLockDegrees = 0.05f;
+	private const float HeadOnTargetDegrees = 5.0f;     // the shot must be on an enemy body to pick a target
+	private const float HeadMinimumRange = 64.0f;       // point blank: every angular metric collapses
+	private const float BoneLockReacquireDegrees = 2.0f;
+	private const int BoneLockRepeats = 3;
+	private const float HeadSnapOffDegrees = 5.0f;
+	private const int HeadSnapRepeats = 2;
+	private const int HeadPrecisionWindowTicks = 1200 * TickRate;
+	private const int BurstGapTicks = TickRate / 4;     // a fire within 0.25 s of the previous one is mid-burst
+	private const int ViewOffLagTicks = 16;             // how far back lag compensation can rewind the victim
+	private const int ViewOffMinimumCandidates = 4;
+	private const float ViewOffMinimumRange = 128.0f;   // close range inflates honest view-to-body angles
+
+	// Blind headshot burst (OSAntiCheat archive: 4 distinct blind headshot victims in 15 s never happened honestly)
+	private const int SpottedPollTicks = 3;              // ~20 Hz, the cadence the thresholds were measured at
+	private const int BlindAfterTicks = 30 * TickRate;   // a sighting older than this no longer places a moving enemy
+	private const int BlindBurstWindowTicks = 15 * TickRate;
+	private const int BlindBurstVictims = 4;
+
+	private static readonly HashSet<string> PelletWeapons = new(StringComparer.OrdinalIgnoreCase) { "xm1014", "nova", "mag7", "sawedoff" };
+
+	internal static readonly HashSet<string> BallisticWeapons = new(StringComparer.OrdinalIgnoreCase)
 	{
 		"ak47","aug","awp","bizon","cz75a","deagle","elite","famas","fiveseven","g3sg1","galilar","glock",
 		"hkp2000","m249","m4a1","m4a1_silencer","mac10","mag7","mp5sd","mp7","mp9","negev","nova","p250",
 		"p90","revolver","sawedoff","scar20","sg556","ssg08","taser","tec9","ump45","usp_silencer","xm1014",
 	};
+
+	private static readonly HashSet<string> AutomaticSprayWeapons = new(StringComparer.OrdinalIgnoreCase)
+	{
+		"ak47","m4a1","m4a1_silencer","galilar","famas","sg556","aug","mp9","mac10","mp7","mp5sd","ump45","p90","bizon","m249","negev",
+	};
+
+	private static readonly HashSet<string> SniperWeapons = new(StringComparer.OrdinalIgnoreCase) { "awp", "ssg08", "scar20", "g3sg1" };
+
+	internal static string StripWeaponPrefix(string weapon) =>
+		weapon.StartsWith("weapon_", StringComparison.OrdinalIgnoreCase) ? weapon[7..] : weapon;
 
 	// Theoretical minimum server ticks (at 64Hz) between consecutive shots of the same weapon.
 	// Derived from CS2 weapon script CycleTime values with a conservative 2-tick safety margin.
@@ -262,25 +289,19 @@ internal sealed class AimbotDetector
 	private readonly PositionFrame[] _frames = new PositionFrame[PositionHistoryLimit];
 	private readonly SilentAimDetector _silentAim = new();
 	private int _latestFrameSlot = -1;
-	private readonly Dictionary<ulong, (List<AimbotIncident> Snap, List<AimbotIncident> Smooth, List<AimbotIncident> Silent, float SilentScore)> _persistentEvidence = new();
+	// Last tick observer o had enemy e in e's spotted mask, at [o * (MaxPlayers + 1) + e]; int.MinValue = never this map
+	private readonly int[] _lastSpottedTick = new int[(MaxPlayers + 1) * (MaxPlayers + 1)];
+	private readonly Dictionary<ulong, (List<AimbotIncident> Snap, List<AimbotIncident> Smooth, List<AimbotIncident> Silent)> _persistentEvidence = new();
 
 	internal SilentAimDetector SilentAim => _silentAim;
 
-	public void UpdateConfig(AimbotConfig settings, SilentAimConfig? silentAimSettings = null)
+	/// <summary>Mirrors mp_teammates_are_enemies; set by the host on load and map change.</summary>
+	public bool TeammatesAreEnemies { get; set; }
+
+	public void UpdateConfig(AimbotConfig settings, SilentAimConfig silentAimSettings)
 	{
 		_settings = settings;
-		if (silentAimSettings != null)
-		{
-			_silentAim.UpdateConfig(silentAimSettings);
-		}
-		else
-		{
-			_silentAim.UpdateConfig(new SilentAimConfig
-			{
-				Enabled = settings.Enabled && settings.EnableSilentAim,
-				Punishment = settings.Punishment
-			});
-		}
+		_silentAim.UpdateConfig(silentAimSettings);
 	}
 
 	public AimbotDetector(
@@ -297,6 +318,7 @@ internal sealed class AimbotDetector
 		_networkSafety = networkSafety;
 		for (int i = 0; i < _players.Length; i++) _players[i] = new PlayerState();
 		for (int i = 0; i < _frames.Length; i++) _frames[i] = new PositionFrame();
+		Array.Fill(_lastSpottedTick, int.MinValue);
 	}
 
 	internal PlayerState GetState(int slot) => _players[slot];
@@ -306,6 +328,7 @@ internal sealed class AimbotDetector
 		_persistentEvidence.Clear();
 		_silentAim.Reset();
 		_latestFrameSlot = -1;
+		Array.Fill(_lastSpottedTick, int.MinValue);
 		for (int i = 0; i < _players.Length; i++) _players[i] = new PlayerState();
 		for (int i = 0; i < _frames.Length; i++)
 		{
@@ -324,6 +347,13 @@ internal sealed class AimbotDetector
 
 		for (int i = 0; i < _frames.Length; i++)
 			_frames[i].Players[id] = default;
+
+		// A new player in this slot has seen nobody, and nobody has seen him.
+		for (int other = 0; other <= MaxPlayers; other++)
+		{
+			_lastSpottedTick[id * (MaxPlayers + 1) + other] = int.MinValue;
+			_lastSpottedTick[other * (MaxPlayers + 1) + id] = int.MinValue;
+		}
 	}
 
 	public static bool IsEligibleHuman(IPlayer? p) =>
@@ -332,7 +362,7 @@ internal sealed class AimbotDetector
 	public bool AreOpponents(int a, int b)
 	{
 		bool aPlays = a == 2 || a == 3, bPlays = b == 2 || b == 3;
-		return aPlays && bPlays && (a != b || _settings.TeammatesAreEnemies);
+		return aPlays && bPlays && (a != b || TeammatesAreEnemies);
 	}
 
 	public bool AreEnemies(int aId, int bId)
@@ -413,14 +443,11 @@ internal sealed class AimbotDetector
 			bool hasAttackAngles = false;
 			int idx = pb.Attack1StartHistoryIndex;
 			int histCount = pb.InputHistory.Count;
-			bool hasVA = false;
 
 			if (idx >= 0 && idx < histCount)
 			{
 				var entry = pb.InputHistory.Get(idx);
-				hasVA = entry.Accessor.HasField("view_angles");
-
-				if (hasVA)
+				if (entry.Accessor.HasField("view_angles"))
 				{
 					QAngle shotAngles = entry.ViewAngles;
 					if (AimMath.IsFinite(shotAngles))
@@ -451,12 +478,7 @@ internal sealed class AimbotDetector
 				}
 			}
 
-			st.LastIdx = idx;
-			st.LastHistCount = histCount;
-			st.LastHasVA = hasVA;
-
 			StoreValidatedCommand(
-				player,
 				st,
 				number,
 				b.ClientTick,
@@ -503,7 +525,6 @@ internal sealed class AimbotDetector
 		}
 
 		return StoreValidatedCommand(
-			player,
 			st,
 			commandNumber,
 			clientTick,
@@ -529,7 +550,6 @@ internal sealed class AimbotDetector
 	}
 
 	private bool StoreValidatedCommand(
-		IPlayer player,
 		PlayerState st,
 		int number,
 		int clientTick,
@@ -541,23 +561,13 @@ internal sealed class AimbotDetector
 		float subtickYawTravel,
 		bool subtickAnglesValid)
 	{
-		// Anti-Untrusted deterministic exploit check with 60-second per-player alert latch:
-		// Genuine CS2 client clamps pitch to [-89.0°, +89.0°] and roll to 0.0°.
+		// Out-of-bounds / non-finite angles are never stored for aim analysis.
+		// Reporting them is AntiAim's job (ANTI_UNTRUSTED, same bounds and 60 s latch).
 		if (!AimMath.IsFinite(baseAngles) || !AimMath.IsFinite(effectiveAngles) || !subtickAnglesValid
 			|| baseAngles.X < -89.5f || baseAngles.X > 89.5f || MathF.Abs(baseAngles.Z) > 50.0f
 			|| effectiveAngles.X < -95.0f || effectiveAngles.X > 95.0f || MathF.Abs(effectiveAngles.Z) > 50.0f)
 		{
 			StatSkipNonFinite++;
-			DateTime now = DateTime.UtcNow;
-			st.UntrustedAngleCount++;
-			bool isNonFinite = !AimMath.IsFinite(baseAngles) || !AimMath.IsFinite(effectiveAngles) || !subtickAnglesValid;
-			if ((isNonFinite || st.UntrustedAngleCount >= 2) && (now - st.LastUntrustedAlertTime).TotalSeconds >= 60.0)
-			{
-				st.LastUntrustedAlertTime = now;
-				st.UntrustedAngleCount = 0;
-				StatDetections++;
-				_announce(player, "ANTI_UNTRUSTED", $"Invalid viewangles: Pitch {effectiveAngles.X:F2}°, Yaw {effectiveAngles.Y:F2}°, Roll {effectiveAngles.Z:F2}°. Deterministic exploit.");
-			}
 			return false;
 		}
 
@@ -570,7 +580,6 @@ internal sealed class AimbotDetector
 			HasAttackAngles = hasAttackAngles,
 			SubtickPitchTravel = subtickPitchTravel,
 			SubtickYawTravel = subtickYawTravel,
-			SubtickAnglesValid = subtickAnglesValid,
 			IsShot = isShot
 		});
 		StatStored++;
@@ -592,7 +601,6 @@ internal sealed class AimbotDetector
 		if (cmd == null)
 		{
 			StatSetupMiss++;
-			LastSetupMissDiag = $"cmd {commandNumber}, stored latest {(st.Commands.Count > 0 ? st.Commands[^1].CommandNumber : -1)}";
 			return;
 		}
 
@@ -621,6 +629,12 @@ internal sealed class AimbotDetector
 
 		if (!_settings.Enabled)
 			return;
+
+		if (_settings.EnableBlindHeadshotBurst && currentTick % SpottedPollTicks == 0)
+		{
+			for (int id = 0; id < MaxPlayers; id++)
+				PollSpotted(id, currentTick);
+		}
 
 		for (int id = 0; id < MaxPlayers; id++)
 		{
@@ -705,7 +719,6 @@ internal sealed class AimbotDetector
 				Airborne = airborne,
 				Scoped = scoped,
 				PingMs = pingMs,
-				InterpTicks = 2.0f,
 			};
 		}
 	}
@@ -720,22 +733,8 @@ internal sealed class AimbotDetector
 
 	private bool FindPosition(int tick, int id, out TrackedPosition pos)
 	{
-		if (tick < 0 || id < 0 || id > MaxPlayers)
-		{
-			pos = default;
-			return false;
-		}
-
-		int slot = tick & (PositionHistoryLimit - 1);
-		var frame = _frames[slot];
-		if (frame.ServerTick == tick)
-		{
-			pos = frame.Players[id];
-			return pos.Valid;
-		}
-
-		pos = default;
-		return false;
+		pos = id is >= 0 and <= MaxPlayers && FindFrame(tick) is { } frame ? frame.Players[id] : default;
+		return pos.Valid;
 	}
 
 	public void OnWeaponFire(IPlayer player, string weapon, int currentTick)
@@ -743,8 +742,7 @@ internal sealed class AimbotDetector
 		if (!_settings.Enabled || !IsEligibleHuman(player))
 			return;
 
-		if (weapon.StartsWith("weapon_", StringComparison.OrdinalIgnoreCase))
-			weapon = weapon[7..];
+		weapon = StripWeaponPrefix(weapon);
 
 		if (!BallisticWeapons.Contains(weapon))
 			return;
@@ -752,6 +750,8 @@ internal sealed class AimbotDetector
 		StatWeaponFires++;
 
 		var st = _players[player.PlayerID];
+		bool firstOfBurst = st.LastFireTick < 0 || currentTick - st.LastFireTick >= BurstGapTicks;
+		st.LastFireTick = currentTick;
 
 		// Evaluate Doubletap / Rapid-Fire exploit before command matching
 		if (_settings.EnableDoubletap)
@@ -759,32 +759,15 @@ internal sealed class AimbotDetector
 			EvaluateDoubletap(player, st, weapon, currentTick);
 		}
 
-		var newestShotCmd = st.Commands.LastOrDefault(c => c.IsShot);
-		if (newestShotCmd == null)
-			StatAgeNone++;
-		else if (!newestShotCmd.Simulated)
-			StatAgeNoSim++;
-		else
-		{
-			long age = (long)currentTick - newestShotCmd.ServerTick;
-			if (age < -1) StatAgeLtNeg1++;
-			else if (age == -1) StatAgeEqNeg1++;
-			else if (age == 0) StatAgeEq0++;
-			else if (age == 1) StatAgeEq1++;
-			else StatAgeGt1++;
-		}
-
 		// Primary search: unconsumed simulated shot commands within [-1, +1] ticks.
 		// IMPORTANT: Do NOT mark non-selected candidates as Consumed = true, so rapid fire
 		// or dual-command ticks remain available for subsequent weapon_fire events.
 		AimCommand? matchedCandidate = null;
-		int candidateCount = 0;
 		for (int ci = st.Commands.Count - 1; ci >= 0; ci--)
 		{
 			var c = st.Commands[ci];
 			if (c.IsShot && c.Simulated && !c.Consumed && (long)currentTick - c.ServerTick is >= -1 and <= 1)
 			{
-				candidateCount++;
 				if (matchedCandidate == null || Math.Abs(c.ServerTick - currentTick) < Math.Abs(matchedCandidate.ServerTick - currentTick))
 				{
 					matchedCandidate = c;
@@ -804,8 +787,7 @@ internal sealed class AimbotDetector
 				var c = st.Commands[ci];
 				if (c.Simulated && !c.Consumed && (long)currentTick - c.ServerTick is >= -2 and <= 2)
 				{
-					candidateCount++;
-					if (matchedCandidate == null || Math.Abs(c.ServerTick - currentTick) < Math.Abs(matchedCandidate.ServerTick - currentTick))
+						if (matchedCandidate == null || Math.Abs(c.ServerTick - currentTick) < Math.Abs(matchedCandidate.ServerTick - currentTick))
 					{
 						matchedCandidate = c;
 					}
@@ -817,22 +799,7 @@ internal sealed class AimbotDetector
 		{
 			StatFireNoMatch++;
 
-			AimCommand? lastShotCmd = null;
-			int histShot = 0;
-			for (int ci = st.Commands.Count - 1; ci >= 0; ci--)
-			{
-				if (st.Commands[ci].IsShot)
-				{
-					histShot++;
-					lastShotCmd ??= st.Commands[ci];
-				}
-			}
-
-			LastFireDiag = lastShotCmd == null
-				? $"tick={currentTick} cands={candidateCount} histShot=0 lastShot=none"
-				: $"tick={currentTick} cands={candidateCount} histShot={histShot} lastShot=cmd{lastShotCmd.CommandNumber} sim={lastShotCmd.Simulated} serverTick={lastShotCmd.ServerTick} age={(lastShotCmd.ServerTick < 0 ? "NA" : $"{currentTick - lastShotCmd.ServerTick}")}";
-
-			_debug($"{Name(player)} weapon_fire unmatched: {candidateCount} candidate commands at tick {currentTick} (lastCmd idx={st.LastIdx} histCount={st.LastHistCount} hasVA={st.LastHasVA} recentShotCmds={histShot}/{st.Commands.Count}).");
+			_debug($"{Name(player)} weapon_fire unmatched at tick {currentTick}.");
 			return;
 		}
 
@@ -844,7 +811,8 @@ internal sealed class AimbotDetector
 		{
 			Command = command,
 			FireTick = currentTick,
-			Weapon = weapon
+			Weapon = weapon,
+			FirstOfBurst = firstOfBurst
 		};
 		st.Shots.Add(shotRecord);
 
@@ -855,33 +823,10 @@ internal sealed class AimbotDetector
 
 		EvaluateSprayRecoilPattern(player, st, command, weapon, currentTick);
 		RecordAimedShotAndIrregularAttempt(player, st, shotRecord, currentTick);
+		EvaluateHeadPrecision(player, st, command, weapon, firstOfBurst, currentTick);
 
 		_debug($"{Name(player)} weapon_fire matched command {command.CommandNumber}, server tick {command.ServerTick}, fire tick {currentTick}.");
 	}
-
-	private static bool IsAutomaticSprayWeapon(string weapon) =>
-		weapon.Equals("ak47", StringComparison.OrdinalIgnoreCase)
-		|| weapon.Equals("m4a1", StringComparison.OrdinalIgnoreCase)
-		|| weapon.Equals("m4a1_silencer", StringComparison.OrdinalIgnoreCase)
-		|| weapon.Equals("galilar", StringComparison.OrdinalIgnoreCase)
-		|| weapon.Equals("famas", StringComparison.OrdinalIgnoreCase)
-		|| weapon.Equals("sg556", StringComparison.OrdinalIgnoreCase)
-		|| weapon.Equals("aug", StringComparison.OrdinalIgnoreCase)
-		|| weapon.Equals("mp9", StringComparison.OrdinalIgnoreCase)
-		|| weapon.Equals("mac10", StringComparison.OrdinalIgnoreCase)
-		|| weapon.Equals("mp7", StringComparison.OrdinalIgnoreCase)
-		|| weapon.Equals("mp5sd", StringComparison.OrdinalIgnoreCase)
-		|| weapon.Equals("ump45", StringComparison.OrdinalIgnoreCase)
-		|| weapon.Equals("p90", StringComparison.OrdinalIgnoreCase)
-		|| weapon.Equals("bizon", StringComparison.OrdinalIgnoreCase)
-		|| weapon.Equals("m249", StringComparison.OrdinalIgnoreCase)
-		|| weapon.Equals("negev", StringComparison.OrdinalIgnoreCase);
-
-	private static bool IsSniperWeapon(string weapon) =>
-		weapon.Equals("awp", StringComparison.OrdinalIgnoreCase)
-		|| weapon.Equals("ssg08", StringComparison.OrdinalIgnoreCase)
-		|| weapon.Equals("scar20", StringComparison.OrdinalIgnoreCase)
-		|| weapon.Equals("g3sg1", StringComparison.OrdinalIgnoreCase);
 
 	/// <summary>
 	/// Evaluates continuous automatic rifle/SMG spray shots against Vanguard RECOIL_THRESHOLD (&gt;= 80% compensation)
@@ -890,7 +835,7 @@ internal sealed class AimbotDetector
 	/// </summary>
 	private void EvaluateSprayRecoilPattern(IPlayer player, PlayerState st, AimCommand command, string weapon, int currentTick)
 	{
-		if (!_settings.EnableRcsCheck || !IsAutomaticSprayWeapon(weapon) || (_networkSafety != null && _networkSafety.ShouldSkipDetection(player.PlayerID, out _)))
+		if (!_settings.EnableRcsCheck || !AutomaticSprayWeapons.Contains(weapon) || (_networkSafety != null && _networkSafety.ShouldSkipDetection(player.PlayerID, out _)))
 		{
 			st.SprayShotCount = 0;
 			st.LastSprayFireTick = -1;
@@ -976,7 +921,7 @@ internal sealed class AimbotDetector
 		bool haveAttacker = FindPosition(cmd.ServerTick, player.PlayerID, out var attackerPos);
 		bool airborne = cmd.Airborne || (haveAttacker && attackerPos.Airborne);
 		bool scoped = cmd.Scoped || (haveAttacker && attackerPos.Scoped);
-		bool sniper = IsSniperWeapon(shotRecord.Weapon);
+		bool sniper = SniperWeapons.Contains(shotRecord.Weapon);
 		bool noScope = sniper && !scoped;
 
 		DateTime now = DateTime.UtcNow;
@@ -986,7 +931,6 @@ internal sealed class AimbotDetector
 		{
 			st.IrregularHistory.RemoveAll(x => now - x.Time >= EvidenceWindow);
 			st.IrregularHistory.Add(new IrregularSample { Time = now, Success = false, Points = 0 });
-			shotRecord.IrregularCounted = true;
 		}
 
 		// 2. Inhuman Accuracy attempt tracking (PREDICTION_THRESHOLD >= 95% across >= 35 aimed shots at >= 100u)
@@ -1030,6 +974,166 @@ internal sealed class AimbotDetector
 	}
 
 	/// <summary>
+	/// Adds <paramref name="tick"/> to <paramref name="ticks"/> and returns true (clearing it) once it holds
+	/// <paramref name="needed"/> entries inside <paramref name="windowTicks"/>.
+	/// </summary>
+	internal static bool RepeatedWithin(List<int> ticks, int tick, int windowTicks, int needed)
+	{
+		ticks.Add(tick);
+		while (tick - ticks[0] > windowTicks)
+			ticks.RemoveAt(0);
+		if (ticks.Count < needed)
+			return false;
+		ticks.Clear();
+		return true;
+	}
+
+	/// <summary>
+	/// BONE_LOCK: the view sits on an enemy's head centre (≤0.05°) at the shot, again and again. A human scatters
+	/// 1–2° around the head even at pro level; one exact hit is chance, a repeated one is a computed angle. A lock
+	/// counts once per hold: the aim has to leave it by 2° before the next lock counts.
+	/// HEAD_SNAP: the same landing precision on any shot (mid-spray included), with the view ≥5° off that head one
+	/// tick before. A hand cannot cross that angle and stop on the head centre in a single tick.
+	/// </summary>
+	private void EvaluateHeadPrecision(IPlayer player, PlayerState st, AimCommand cmd, string weapon, bool firstOfBurst, int currentTick)
+	{
+		bool boneLock = _settings.EnableBoneLock && firstOfBurst;
+		if ((!boneLock && !_settings.EnableHeadSnap) || (_networkSafety != null && _networkSafety.ShouldSkipDetection(player.PlayerID, out _)))
+			return;
+
+		// weapon_fire can arrive before this tick's frame is captured; the previous tick is then the closest.
+		int tick = FindFrame(cmd.ServerTick) != null ? cmd.ServerTick : cmd.ServerTick - 1;
+		var frame = FindFrame(tick);
+		if (frame == null)
+			return;
+
+		ref readonly var me = ref frame.Players[player.PlayerID];
+		if (!me.Valid || !me.Alive || me.Teleported)
+			return;
+		Vector eye = cmd.EyePositionValid ? cmd.EyePosition : me.Eye;
+
+		int targetId = -1;
+		float bestBody = HeadOnTargetDegrees;
+		for (int id = 0; id < MaxPlayers; id++)
+		{
+			ref readonly var t = ref frame.Players[id];
+			if (id == player.PlayerID || !t.Valid || !t.Alive || t.Teleported || !AreOpponents(me.Team, t.Team))
+				continue;
+			float err = AimMath.NearestBodyAimError(eye, cmd.Angles, t.Origin, t.Crouched);
+			if (err < bestBody)
+			{
+				bestBody = err;
+				targetId = id;
+			}
+		}
+		if (targetId < 0)
+			return;
+
+		ref readonly var target = ref frame.Players[targetId];
+		float range = target.Origin.Distance(me.Origin);
+		if (!float.IsFinite(range) || range < HeadMinimumRange)
+			return;
+		float headError = AimMath.AimError(eye, cmd.Angles, target.Eye);
+		if (_settings.EnableHeadSnap && headError <= HeadLockDegrees)
+			EvaluateHeadSnap(player, st, cmd, targetId, tick, headError, range, weapon, currentTick);
+		if (!boneLock)
+			return;
+
+		if (st.BoneLockCommand >= 0 && !st.BoneLockDeparted)
+		{
+			for (int ci = st.Commands.Count - 1; ci >= 0 && st.Commands[ci].CommandNumber > st.BoneLockCommand; ci--)
+			{
+				if (AimMath.AngularDistance(st.BoneLockAngles, st.Commands[ci].Angles) >= BoneLockReacquireDegrees)
+				{
+					st.BoneLockDeparted = true;
+					break;
+				}
+			}
+		}
+
+		if (headError > HeadLockDegrees || (st.BoneLockCommand >= 0 && !st.BoneLockDeparted))
+			return;
+
+		st.BoneLockCommand = cmd.CommandNumber;
+		st.BoneLockAngles = cmd.Angles;
+		st.BoneLockDeparted = false;
+		if (!RepeatedWithin(st.BoneLockTicks, currentTick, HeadPrecisionWindowTicks, BoneLockRepeats))
+			return;
+
+		StatDetections++;
+		_announce(player, "BONE_LOCK",
+			$"{BoneLockRepeats} separate first-of-burst shots landed within {HeadLockDegrees:F2}° of an enemy's head centre in 20 min " +
+			$"(latest {headError:F3}° at {range:F0}u, {weapon}). Human aim scatters 1-2° around the head.");
+	}
+
+	private void EvaluateHeadSnap(IPlayer player, PlayerState st, AimCommand cmd, int targetId, int tick, float headError, float range, string weapon, int currentTick)
+	{
+		var prev = FindCommand(st, cmd.CommandNumber - 1);
+		if (prev == null || prev.ServerTick != cmd.ServerTick - 1
+			|| !FindPosition(tick - 1, targetId, out var target) || !target.Alive || target.Teleported
+			|| !FindPosition(tick - 1, player.PlayerID, out var me) || !me.Alive)
+			return;
+
+		Vector eye = prev.EyePositionValid ? prev.EyePosition : me.Eye;
+		float before = AimMath.AimError(eye, prev.Angles, target.Eye);
+		if (!float.IsFinite(before) || before < HeadSnapOffDegrees
+			|| !RepeatedWithin(st.HeadSnapTicks, currentTick, HeadPrecisionWindowTicks, HeadSnapRepeats))
+			return;
+
+		StatDetections++;
+		_announce(player, "HEAD_SNAP",
+			$"{HeadSnapRepeats} shots in 20 min went from ≥{HeadSnapOffDegrees:F0}° off an enemy's head to within {HeadLockDegrees:F2}° of its centre in one tick " +
+			$"(latest {before:F1}° → {headError:F3}° at {range:F0}u, {weapon}).");
+	}
+
+	private void PollSpotted(int enemy, int tick)
+	{
+		if (_getPlayer(enemy)?.PlayerPawn is not { IsValid: true } pawn)
+			return;
+		var mask = pawn.EntitySpottedState.SpottedByMask;
+		NoteSpotted(mask[0] | ((ulong)mask[1] << 32), enemy, tick);
+	}
+
+	/// <summary>Records that every observer whose bit (= slot) is set in <paramref name="spottedBy"/> sees <paramref name="enemy"/>.</summary>
+	internal void NoteSpotted(ulong spottedBy, int enemy, int tick)
+	{
+		for (; spottedBy != 0; spottedBy &= spottedBy - 1)
+			_lastSpottedTick[System.Numerics.BitOperations.TrailingZeroCount(spottedBy) * (MaxPlayers + 1) + enemy] = tick;
+	}
+
+	/// <summary>
+	/// BLIND_HS_BURST: headshot kills on 4 different enemies inside 15 s, none of whom the killer had spotted in the
+	/// previous 30 s (or ever this map). Sound places one enemy, a callout maybe two; four unseen one-taps is information
+	/// no legitimate channel gives. A kill on a recently spotted victim neither counts nor breaks the burst.
+	/// </summary>
+	private void EvaluateBlindHeadshot(IPlayer attacker, int victimId, int currentTick)
+	{
+		PollSpotted(victimId, currentTick); // the poll can be 2 ticks old
+		int seen = _lastSpottedTick[attacker.PlayerID * (MaxPlayers + 1) + victimId];
+		if (seen != int.MinValue && currentTick - seen < BlindAfterTicks)
+			return;
+
+		var kills = _players[attacker.PlayerID].BlindHeadshots;
+		while (kills.Count > 0 && currentTick - kills[0].Tick > BlindBurstWindowTicks)
+			kills.RemoveAt(0);
+		kills.Add((currentTick, victimId));
+
+		ulong victims = 0;
+		foreach (var k in kills)
+			victims |= 1UL << (k.Victim & 63);
+		int distinct = System.Numerics.BitOperations.PopCount(victims);
+		if (distinct < BlindBurstVictims)
+			return;
+
+		float span = (currentTick - kills[0].Tick) / (float)TickRate;
+		kills.Clear();
+		StatDetections++;
+		_announce(attacker, "BLIND_HS_BURST",
+			$"{distinct} headshot kills in {span:F1}s on {distinct} different enemies he had not spotted in the previous 30 s. " +
+			"No honest burst of 4 unseen victims exists in OSAntiCheat's archive.");
+	}
+
+	/// <summary>
 	/// Evaluates repeated improbable kills (airborne / sniper no-scope at &gt;= 10m).
 	/// Ported from irregular behavior module.
 	/// </summary>
@@ -1045,17 +1149,22 @@ internal sealed class AimbotDetector
 		float distanceMeters,
 		int currentTick)
 	{
+		if (_settings.Enabled && _settings.EnableBlindHeadshotBurst && headshot && IsEligibleHuman(attacker) && victim.IsValid
+			&& attacker.PlayerID != victim.PlayerID && BallisticWeapons.Contains(StripWeaponPrefix(weapon)) && AreEnemies(attacker.PlayerID, victim.PlayerID))
+		{
+			EvaluateBlindHeadshot(attacker, victim.PlayerID, currentTick);
+		}
+
 		if (!_settings.Enabled || !_settings.EnableIrregularBehaviorCheck || !IsEligibleHuman(attacker) || !victim.IsValid || attacker.PlayerID == victim.PlayerID)
 			return;
 
-		if (weapon.StartsWith("weapon_", StringComparison.OrdinalIgnoreCase))
-			weapon = weapon[7..];
+		weapon = StripWeaponPrefix(weapon);
 
 		if (!BallisticWeapons.Contains(weapon) || !float.IsFinite(distanceMeters) || distanceMeters < 10.0f)
 			return;
 
 		var st = _players[attacker.PlayerID];
-		bool sniper = IsSniperWeapon(weapon);
+		bool sniper = SniperWeapons.Contains(weapon);
 		bool isNoScope = sniper && noscope;
 		bool isAirborne = attackerInAir;
 
@@ -1160,13 +1269,12 @@ internal sealed class AimbotDetector
 		st.LastWeaponFireName = weapon;
 	}
 
-	public int? OnPlayerHurt(IPlayer attacker, IPlayer victim, string weapon, int currentTick)
+	public int? OnPlayerHurt(IPlayer attacker, IPlayer victim, string weapon, int currentTick, int hitgroup = -1)
 	{
 		if (!_settings.Enabled || !IsEligibleHuman(attacker) || !victim.IsValid || attacker.PlayerID == victim.PlayerID)
 			return null;
 
-		if (weapon.StartsWith("weapon_", StringComparison.OrdinalIgnoreCase))
-			weapon = weapon[7..];
+		weapon = StripWeaponPrefix(weapon);
 
 		StatHurts++;
 
@@ -1236,6 +1344,8 @@ internal sealed class AimbotDetector
 			return command.CommandNumber;
 		}
 
+		EvaluateViewOffHit(attacker, victim.PlayerID, shot, weapon, hitgroup, currentTick);
+
 		if (st.Pending)
 		{
 			Evaluate(attacker, st, command.ServerTick);
@@ -1256,6 +1366,50 @@ internal sealed class AimbotDetector
 
 		Evaluate(attacker, st, command.ServerTick);
 		return command.CommandNumber;
+	}
+
+	/// <summary>
+	/// Measures how far the camera (base viewangles) pointed from the victim when a first-of-burst bullet hurt
+	/// them: the minimum over every position the victim held in the lag-compensation window, so an honest laggy
+	/// shot matches its rewound position. The SilentAim module decides whether that is silent aim.
+	/// </summary>
+	private void EvaluateViewOffHit(IPlayer attacker, int victimId, ShotRecord shot, string weapon, int hitgroup, int currentTick)
+	{
+		if (!shot.FirstOfBurst || PelletWeapons.Contains(weapon) || weapon.Equals("taser", StringComparison.OrdinalIgnoreCase)
+			|| (_networkSafety != null && _networkSafety.ShouldSkipDetection(attacker.PlayerID, out _)))
+			return;
+
+		var cmd = shot.Command;
+		Vector eye;
+		if (cmd.EyePositionValid)
+			eye = cmd.EyePosition;
+		else if (FindPosition(cmd.ServerTick, attacker.PlayerID, out var me))
+			eye = me.Eye;
+		else
+			return;
+
+		float viewError = 180.0f, distance = -1.0f;
+		int candidates = 0;
+		for (int k = 0; k <= ViewOffLagTicks; k++)
+		{
+			if (!FindPosition(cmd.ServerTick - k, victimId, out var v) || !v.Alive || v.Teleported)
+				continue;
+			float d = v.Origin.Distance(eye);
+			if (!float.IsFinite(d) || d < ViewOffMinimumRange)
+				return;
+			if (distance < 0f)
+				distance = d;
+			candidates++;
+			viewError = MathF.Min(viewError, AimMath.NearestBodyAimError(eye, cmd.BaseAngles, v.Origin, v.Crouched));
+		}
+		if (candidates < ViewOffMinimumCandidates)
+			return;
+
+		if (_silentAim.EvaluateViewOffHit(attacker.PlayerID, victimId, viewError, distance, weapon, hitgroup == 1, currentTick) is { } hit)
+		{
+			StatDetections++;
+			_announce(attacker, hit.Detection, hit.Evidence);
+		}
 	}
 
 	private void EvaluateInhumanAccuracy(IPlayer attacker, PlayerState st)
@@ -1303,8 +1457,7 @@ internal sealed class AimbotDetector
 			}
 		}
 
-		float interpTicks = attackerPos.InterpTicks > 0f ? attackerPos.InterpTicks : 2.0f;
-		int lagTicks = (int)MathF.Round((pingMs * 0.001f * TickRate) + interpTicks);
+		int lagTicks = (int)MathF.Round((pingMs * 0.001f * TickRate) + InterpTicks);
 		return Math.Clamp(lagTicks, 0, 32);
 	}
 
@@ -1360,19 +1513,13 @@ internal sealed class AimbotDetector
 			for (int d = -2; d <= 2; d++)
 			{
 				int cand = Math.Clamp(estLag + d, 1, 32);
-				bool exists = false;
-				for (int k = 0; k < offsetCount; k++)
-					if (candidateOffsets[k] == cand) exists = true;
-				if (!exists)
+				if (!candidateOffsets[..offsetCount].Contains(cand))
 					candidateOffsets[offsetCount++] = cand;
 			}
 		}
 		for (int extra = 1; extra <= 8 && offsetCount < candidateOffsets.Length; extra++)
 		{
-			bool exists = false;
-			for (int k = 0; k < offsetCount; k++)
-				if (candidateOffsets[k] == extra) exists = true;
-			if (!exists)
+			if (!candidateOffsets[..offsetCount].Contains(extra))
 				candidateOffsets[offsetCount++] = extra;
 		}
 
@@ -1428,7 +1575,6 @@ internal sealed class AimbotDetector
 		bool ruleMatched = false;
 		bool isBlatantSnap = false;
 		bool isBlatantLaser = false;
-		float incidentWeight = 1.0f;
 
 		int smoothBodyPoint = 0;
 		float smoothShotError = 180.0f;
@@ -1473,7 +1619,6 @@ internal sealed class AimbotDetector
 				smoothShotError,
 				targetAngularRadius);
 
-			st.SilentAimScore = silentResult.AccumulatedScore;
 			if (silentResult.Triggered)
 			{
 				suspicious = true;
@@ -1599,7 +1744,6 @@ internal sealed class AimbotDetector
 				largestSnap = snap;
 				bestBefore = before;
 				bestAfter = after;
-				incidentWeight = isBlatantRageSnap ? 3.0f : 1.0f;
 			}
 			else if (converged)
 				reusedSnap = true;
@@ -1795,10 +1939,7 @@ internal sealed class AimbotDetector
 					bestBefore = smoothBefore;
 					bestAfter = smoothAfter;
 					if (isBlatantLaserTrajectory)
-					{
 						isBlatantLaser = true;
-						incidentWeight = 3.0f;
-					}
 				}
 				else if (Utils.DebugMode)
 				{
@@ -1849,7 +1990,6 @@ internal sealed class AimbotDetector
 				st.SnapEvidence.AddRange(cached.Snap);
 				st.SmoothEvidence.AddRange(cached.Smooth);
 				st.SilentEvidence.AddRange(cached.Silent);
-				st.SilentAimScore = cached.SilentScore;
 			}
 		}
 
@@ -1864,15 +2004,14 @@ internal sealed class AimbotDetector
 			_ => st.SnapEvidence
 		};
 
-		incidents.Add(new AimbotIncident(now, matchedRule, largestSnap, bestBefore, bestAfter, incidentWeight));
+		incidents.Add(new AimbotIncident(now, matchedRule, largestSnap, bestBefore, bestAfter));
 
 		if (steamId > 0)
 		{
 			_persistentEvidence[steamId] = (
 				new List<AimbotIncident>(st.SnapEvidence),
 				new List<AimbotIncident>(st.SmoothEvidence),
-				new List<AimbotIncident>(st.SilentEvidence),
-				st.SilentAimScore);
+				new List<AimbotIncident>(st.SilentEvidence));
 		}
 
 		bool isBlatant = isBlatantSnap || matchedRule == EvidenceType.SilentAim;
@@ -1916,7 +2055,6 @@ internal sealed class AimbotDetector
 			st.SnapEvidence.Clear();
 			st.SmoothEvidence.Clear();
 			st.SilentEvidence.Clear();
-			st.SilentAimScore = 0f;
 			if (steamId > 0)
 				_persistentEvidence.Remove(steamId);
 		}

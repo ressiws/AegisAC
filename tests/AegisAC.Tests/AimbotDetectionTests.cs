@@ -25,7 +25,7 @@ public class AimbotDetectionTests
             SmoothMinimumPathEfficiency = 0.93f,
             EnableSilentAim = true,
             EnableDoubletap = true,
-            EnableAntiAim = true
+            EnableHeadSnap = false // the synthetic snaps below land exactly on the head; HEAD_SNAP has its own test
         };
         public readonly AimbotDetector Detector;
 
@@ -474,5 +474,145 @@ public class AimbotDetectionTests
         }
 
         Assert.Contains(h.Detections, d => d.Module == "INHUMAN_ACCURACY");
+    }
+
+    [Fact]
+    public void BoneLock_ThreeReacquiredHeadCentreShots_Flags_ButOneHeldAngleDoesNot()
+    {
+        var h = new AimbotTestHarness();
+        var (attacker, _) = h.AddPlayer(1, team: 2, origin: new Vector(0f, 0f, 0f));
+        h.AddPlayer(2, team: 3, origin: new Vector(500f, 0f, 0f));
+        QAngle head = AimMath.Bearing(new Vector(0f, 0f, 64f), new Vector(500f, 0f, 64f));
+        int tick = 1;
+
+        // One held angle tapped three times is one lock, not three.
+        for (int tap = 0; tap < 3; tap++)
+        {
+            for (int i = 0; i < 20; i++, tick++)
+                h.StepTick(tick, attacker, tick, head, head, fireWeapon: i == 0, weapon: "deagle");
+        }
+        Assert.DoesNotContain(h.Detections, d => d.Module == "BONE_LOCK");
+
+        // The aim leaves the head (3°), walks back 1° per tick and lands on its centre: two more locks make three.
+        for (int lockN = 0; lockN < 2; lockN++)
+        {
+            for (int i = 0; i < 20; i++, tick++)
+            {
+                float yawOff = i < 16 ? 3f : 19 - i; // 3,..,3,3,2,1,0
+                var ang = new QAngle(head.X, head.Y + yawOff, 0f);
+                h.StepTick(tick, attacker, tick, ang, ang, fireWeapon: i == 19, weapon: "deagle");
+            }
+        }
+        Assert.Single(h.Detections, d => d.Module == "BONE_LOCK");
+    }
+
+    [Fact]
+    public void HeadSnap_TwoOneTickPullsOntoHeadCentre_Flag_ButAHeldHeadDoesNot()
+    {
+        var h = new AimbotTestHarness();
+        h.Config.EnableHeadSnap = true;
+        var (attacker, _) = h.AddPlayer(1, team: 2, origin: new Vector(0f, 0f, 0f));
+        h.AddPlayer(2, team: 3, origin: new Vector(500f, 0f, 0f));
+        QAngle head = AimMath.Bearing(new Vector(0f, 0f, 64f), new Vector(500f, 0f, 64f));
+        var off = new QAngle(head.X, head.Y + 8f, 0f);
+        int tick = 1;
+
+        // Held on the head: exact, but no pull a tick before.
+        for (int i = 0; i < 40; i++, tick++)
+            h.StepTick(tick, attacker, tick, head, head, fireWeapon: i % 4 == 0, weapon: "ak47");
+        Assert.DoesNotContain(h.Detections, d => d.Module == "HEAD_SNAP");
+
+        // 8° off, then on the head centre at the shot, twice.
+        for (int snap = 0; snap < 2; snap++)
+        {
+            for (int i = 0; i < 10; i++, tick++)
+                h.StepTick(tick, attacker, tick, off);
+            h.StepTick(tick, attacker, tick, head, head, fireWeapon: true, weapon: "ak47");
+            tick++;
+        }
+        Assert.Single(h.Detections, d => d.Module == "HEAD_SNAP");
+    }
+
+    [Fact]
+    public void ViewOffHit_ThreeFirstBulletHitsWithTheViewElsewhere_FlagsSilentAim()
+    {
+        var h = new AimbotTestHarness();
+        var (attacker, _) = h.AddPlayer(1, team: 2, origin: new Vector(0f, 0f, 0f));
+        var (victim, _) = h.AddPlayer(2, team: 3, origin: new Vector(500f, 0f, 0f));
+        QAngle onTarget = AimMath.Bearing(new Vector(0f, 0f, 64f), new Vector(500f, 0f, 46f));
+        var away = new QAngle(onTarget.X, onTarget.Y + 30f, 0f);
+        int tick = 1;
+
+        // Hits with the camera on the victim never count.
+        for (int shot = 0; shot < 3; shot++)
+        {
+            for (int i = 0; i < 20; i++, tick++)
+                h.StepTick(tick, attacker, tick, onTarget);
+            h.StepTick(tick, attacker, tick, onTarget, onTarget, fireWeapon: true, hurtVictim: victim);
+            tick++;
+        }
+        Assert.DoesNotContain(h.Detections, d => d.Module == "SILENT_AIM_VIEW_OFF");
+
+        // Camera 30° away while the bullets land, three first-of-burst shots.
+        for (int shot = 0; shot < 3; shot++)
+        {
+            for (int i = 0; i < 20; i++, tick++)
+                h.StepTick(tick, attacker, tick, away);
+            h.StepTick(tick, attacker, tick, away, onTarget, fireWeapon: true, hurtVictim: victim);
+            tick++;
+        }
+        Assert.Single(h.Detections, d => d.Module == "SILENT_AIM_VIEW_OFF");
+    }
+
+    [Fact]
+    public void ViewOffHit_FarPrecisionHeadshotsOnTwoEnemies_FlagsFarHeadshot()
+    {
+        var h = new AimbotTestHarness();
+        var (attacker, _) = h.AddPlayer(1, team: 2, origin: new Vector(0f, 0f, 0f));
+        var (v1, _) = h.AddPlayer(2, team: 3, origin: new Vector(800f, 0f, 0f));
+        var (v2, _) = h.AddPlayer(3, team: 3, origin: new Vector(0f, 800f, 0f));
+        int tick = 1;
+
+        foreach (var victim in new[] { v1, v1, v2 })
+        {
+            var head = AimMath.Bearing(new Vector(0f, 0f, 64f), new Vector(victim.PlayerID == 2 ? 800f : 0f, victim.PlayerID == 2 ? 0f : 800f, 64f));
+            var view = new QAngle(head.X, head.Y + 5f, 0f); // 5° off: under the 10° floor, over the far-headshot 4°
+            for (int i = 0; i < 20; i++, tick++)
+                h.StepTick(tick, attacker, tick, view);
+            h.StepTick(tick, attacker, tick, view, head, fireWeapon: true, weapon: "deagle");
+            h.Detector.OnPlayerHurt(attacker, victim, "deagle", tick, hitgroup: 1);
+            if (victim.PlayerID == 2)
+                Assert.DoesNotContain(h.Detections, d => d.Module == "SILENT_AIM_FAR_HS"); // one victim, even twice, is not enough
+            tick++;
+        }
+        Assert.Single(h.Detections, d => d.Module == "SILENT_AIM_FAR_HS");
+    }
+
+    [Fact]
+    public void BlindHeadshotBurst_FourUnspottedVictimsIn15Seconds_Flags_SpottedOnesDoNotCount()
+    {
+        var h = new AimbotTestHarness();
+        var (attacker, _) = h.AddPlayer(1, team: 2, origin: new Vector(0f, 0f, 0f));
+        var victims = new IPlayer[5];
+        for (int v = 0; v < 5; v++)
+            victims[v] = h.AddPlayer(2 + v, team: 3, origin: new Vector(500f, 100f * v, 0f)).Player;
+
+        int tick = 64 * 60;
+        h.Detector.OnGameFrame(tick);
+        h.Detector.NoteSpotted(1UL << attacker.PlayerID, victims[1].PlayerID, tick - 64 * 10); // seen 10 s ago
+        h.Detector.NoteSpotted(1UL << attacker.PlayerID, victims[2].PlayerID, tick - 64 * 40); // seen 40 s ago: stale
+
+        void Kill(IPlayer victim, int at) =>
+            h.Detector.OnPlayerDeath(attacker, victim, "ak47", headshot: true, penetrated: 0, noscope: false,
+                thruSmoke: false, attackerInAir: false, distanceMeters: 15f, currentTick: at);
+
+        Kill(victims[0], tick);
+        Kill(victims[1], tick + 64);      // spotted recently: does not count
+        Kill(victims[2], tick + 128);
+        Kill(victims[3], tick + 192);
+        Assert.DoesNotContain(h.Detections, d => d.Module == "BLIND_HS_BURST");
+
+        Kill(victims[4], tick + 64 * 14); // fourth blind victim inside 15 s
+        Assert.Single(h.Detections, d => d.Module == "BLIND_HS_BURST");
     }
 }

@@ -1,8 +1,11 @@
 using System;
 using System.Collections.Generic;
+using BitOperations = System.Numerics.BitOperations;
 using Microsoft.Extensions.Logging;
 using SwiftlyS2.Shared;
 using SwiftlyS2.Shared.Convars;
+using SwiftlyS2.Shared.Misc;
+using SwiftlyS2.Shared.ProtobufDefinitions;
 using SwiftlyS2.Shared.Natives;
 using AegisAC.Configuration;
 using AegisAC.Utilities.AntiWallHack;
@@ -23,14 +26,16 @@ internal sealed class AntiWallHackDetector : IDisposable
 	private readonly OcclusionTracer _tracer;
 	private readonly VisibilityTracker _tracker;
 	private TransmitHook? _hook;
+	private readonly List<Guid> _messageHooks = new();
 
 	private IConVar? _dontTransmitCVar;
 	private string? _previousDontTransmitVal;
 	private bool _faulted;
-	private bool _roundEnded;
 	private bool _disposed;
 
 	public bool IsActive => _config.Enabled && _hook?.IsHooked == true && !_faulted;
+	// Withholding for real (not Shadow Mode): only then are radar and sounds cut too.
+	private bool IsHiding => IsActive && !_config.ShadowMode;
 	public int HiddenPairs => _tracker.HiddenPairsCount;
 	public int TracesThisTick => _tracer.TracesThisTick;
 	public int BudgetSkipsThisTick => _tracer.BudgetSkipsThisTick;
@@ -60,6 +65,7 @@ internal sealed class AntiWallHackDetector : IDisposable
 		{
 			ConfigureTransmitCVar();
 			_hook = new TransmitHook(_core, OnPostTransmit, OnHookFailure);
+			InstallMessageHooks();
 			if (_hook.IsHooked)
 			{
 				// A fresh hook starts healthy; a fault from an earlier hook must not keep it paused.
@@ -87,6 +93,7 @@ internal sealed class AntiWallHackDetector : IDisposable
 
 		if (!_config.Enabled && wasEnabled)
 		{
+			RemoveMessageHooks();
 			_hook?.Dispose();
 			_hook = null;
 			RestoreTransmitCVar();
@@ -96,18 +103,92 @@ internal sealed class AntiWallHackDetector : IDisposable
 		{
 			InstallHook("installed upon reload");
 		}
+		else if (_config.Enabled)
+		{
+			InstallMessageHooks();
+		}
+	}
+
+	// Positions also leave through messages, not only entities: the radar update and the sounds of a hidden enemy.
+	private void InstallMessageHooks()
+	{
+		RemoveMessageHooks();
+		if (_config.BlockRadarOfHidden)
+		{
+			_messageHooks.Add(_core.NetMessage.HookServerMessage<CCSUsrMsg_ProcessSpottedEntityUpdate>(OnRadar));
+		}
+		if (_config.HiddenSoundMaxDistance > 0f)
+		{
+			_messageHooks.Add(_core.NetMessage.HookServerMessage<CMsgSosStartSoundEvent>(OnSound));
+		}
+	}
+
+	private void RemoveMessageHooks()
+	{
+		foreach (var guid in _messageHooks)
+		{
+			_core.NetMessage.Unhook(guid);
+		}
+		_messageHooks.Clear();
+	}
+
+	/// <summary>The radar update goes to one player at a time: drop it for whoever has a hidden enemy in it.</summary>
+	private HookResult OnRadar(CCSUsrMsg_ProcessSpottedEntityUpdate msg)
+	{
+		if (!IsHiding)
+		{
+			return HookResult.Continue;
+		}
+
+		for (ulong left = msg.Recipients.RecipientsMask; left != 0; left &= left - 1)
+		{
+			int viewer = BitOperations.TrailingZeroCount(left);
+			foreach (var update in msg.EntityUpdates)
+			{
+				if (_tracker.IsWithheld(viewer, _tracker.SlotOfEntity(update.EntityIdx)))
+				{
+					msg.Recipients.RemoveRecipient(viewer);
+					break;
+				}
+			}
+		}
+		return msg.Recipients.GetRecipientCount() == 0 ? HookResult.Stop : HookResult.Continue;
+	}
+
+	/// <summary>Sounds of a hidden enemy only reach those close enough to hear them (sound ESP reads them all).</summary>
+	private HookResult OnSound(CMsgSosStartSoundEvent msg)
+	{
+		if (!IsHiding)
+		{
+			return HookResult.Continue;
+		}
+
+		int source = _tracker.SlotOfEntity(msg.SourceEntityIndex);
+		if (_tracker.Snapshot(source) is not { } target)
+		{
+			return HookResult.Continue;
+		}
+
+		float maxSq = _config.HiddenSoundMaxDistance * _config.HiddenSoundMaxDistance;
+		for (ulong left = msg.Recipients.RecipientsMask; left != 0; left &= left - 1)
+		{
+			int viewer = BitOperations.TrailingZeroCount(left);
+			if (!_tracker.IsWithheld(viewer, source) || _tracker.Snapshot(viewer) is not { } listener)
+			{
+				continue;
+			}
+
+			Vector d = listener.Eye - target.Origin;
+			if (d.X * d.X + d.Y * d.Y + d.Z * d.Z > maxSq)
+			{
+				msg.Recipients.RemoveRecipient(viewer);
+			}
+		}
+		return msg.Recipients.GetRecipientCount() == 0 ? HookResult.Stop : HookResult.Continue;
 	}
 
 	public void OnRoundStart()
 	{
-		_roundEnded = false;
-		_smokeTracker.OnRoundReset();
-		_tracker.Reset();
-	}
-
-	public void OnRoundEnd()
-	{
-		_roundEnded = true;
 		_smokeTracker.OnRoundReset();
 		_tracker.Reset();
 	}
@@ -125,7 +206,6 @@ internal sealed class AntiWallHackDetector : IDisposable
 
 	public void OnMapLoad()
 	{
-		_roundEnded = false;
 		ConfigureTransmitCVar();
 		_smokeTracker.OnRoundReset();
 		_tracker.Reset();
@@ -139,6 +219,24 @@ internal sealed class AntiWallHackDetector : IDisposable
 
 	public void OnWeaponFired(int slot, int currentTick) =>
 		_tracker.OnWeaponFired(slot, currentTick);
+
+	// Area damage ticks for seconds and reaches through walls: holding those pairs would hand every victim's
+	// position to an ESP user who threw the grenade. Only direct hits get the hold.
+	private static readonly HashSet<string> AreaDamageWeapons = new(StringComparer.OrdinalIgnoreCase)
+	{
+		"inferno", "molotov", "incgrenade", "hegrenade", "decoy", "flashbang", "smokegrenade", "planted_c4"
+	};
+
+	public void OnDamage(int attacker, int victim, string weapon, int currentTick)
+	{
+		if (!AreaDamageWeapons.Contains(weapon))
+		{
+			_tracker.OnDamage(attacker, victim, currentTick);
+		}
+	}
+
+	public void OnDeath(int attacker, int victim, int currentTick) =>
+		_tracker.OnDeath(attacker, victim, currentTick);
 
 	public void OnGameFrame(int tick)
 	{
@@ -187,14 +285,14 @@ internal sealed class AntiWallHackDetector : IDisposable
 			return;
 		}
 
-		if (_roundEnded)
-		{
-			_tracker.Reset();
-			return;
-		}
-
 		int tick = _core.Engine.GlobalVars.TickCount;
 		_tracker.BeginFrame(tick);
+
+		// Spectator cameras sit on whoever they follow: nobody gets anyone else's, alive or dead, in any round phase.
+		if (_config.HideCameras && !_config.ShadowMode)
+		{
+			WithholdCameras(infos, count);
+		}
 
 		if (_tracker.ActivePlayerCount < 2)
 		{
@@ -202,6 +300,7 @@ internal sealed class AntiWallHackDetector : IDisposable
 		}
 
 		// First pass: evaluate viewer visibility for all transmitting players
+		ulong seenSlots = 0;
 		for (int offset = 0; offset < count; offset++)
 		{
 			int index = (offset + (tick & int.MaxValue) % count) % count;
@@ -209,17 +308,23 @@ internal sealed class AntiWallHackDetector : IDisposable
 
 			if (TransmitHook.TryReadInfo(infoPtr, out int recipient, out _, out _))
 			{
+				// Each client has one transmit info per call. The same slot twice means the CTransmitInfo layout
+				// moved (e.g. a CS2 update with the 0x240 fallback offset), and the hide lists would land on the
+				// wrong players' masks: pause instead.
+				ulong bit = 1UL << recipient;
+				if ((seenSlots & bit) != 0)
+				{
+					OnHookFailure(new InvalidOperationException($"CheckTransmit slot {recipient} decoded twice in one call; CTransmitInfo layout changed?"));
+					return;
+				}
+				seenSlots |= bit;
+
 				_tracker.EvaluateViewer(recipient, tick);
 			}
 		}
 
-		// When running in Shadow Mode, we compute occlusion and metrics for observation without withholding packets
-		if (_config.ShadowMode)
-		{
-			return;
-		}
-
-		// Second pass: apply suppression masks to entities hidden from each viewer
+		// Second pass: apply suppression masks to entities hidden from each viewer.
+		// Shadow Mode builds the same lists (so HiddenPairs and the death counters are real) but withholds nothing.
 		int withheldCount = 0;
 		for (int i = 0; i < count; i++)
 		{
@@ -230,7 +335,7 @@ internal sealed class AntiWallHackDetector : IDisposable
 			}
 
 			var hiddenList = _tracker.GetHiddenEntities(slot, tick);
-			if (hiddenList == null || hiddenList.Count == 0)
+			if (_config.ShadowMode || hiddenList == null || hiddenList.Count == 0)
 			{
 				continue;
 			}
@@ -253,6 +358,26 @@ internal sealed class AntiWallHackDetector : IDisposable
 		WithheldEntitiesThisTick = withheldCount;
 	}
 
+	private unsafe void WithholdCameras(nint infos, int count)
+	{
+		var cameras = _tracker.Cameras;
+		for (int i = 0; i < count; i++)
+		{
+			if (!TransmitHook.TryReadInfo(((nint*)infos)[i], out int viewer, out nint primary, out nint suppressed))
+			{
+				continue;
+			}
+
+			for (int slot = 0; slot < cameras.Length; slot++)
+			{
+				if (slot != viewer && cameras[slot] > 0 && cameras[slot] < TransmitHook.MaxEntityCount)
+				{
+					TransmitHook.WithholdEntity((uint*)primary, (uint*)suppressed, cameras[slot]);
+				}
+			}
+		}
+	}
+
 	private void OnHookFailure(Exception error)
 	{
 		if (!_faulted)
@@ -266,7 +391,7 @@ internal sealed class AntiWallHackDetector : IDisposable
 	public string Stats()
 	{
 		string hookState = _hook?.IsHooked == true ? (_faulted ? "FAULTED" : (_config.ShadowMode ? "SHADOW" : "ACTIVE")) : "DISABLED";
-		return $"AntiWallHack: Enabled={_config.Enabled}, ShadowMode={_config.ShadowMode}, State={hookState}, HiddenPairs={HiddenPairs}, Withheld={WithheldEntitiesThisTick}, DontTx={_dontTransmitCVar?.ValueAsString ?? "N/A"}, Traces={TracesThisTick}, Skips={BudgetSkipsThisTick}, Smokes={_smokeTracker.ActiveSmokeCount}, GraceTicks={_config.VisibleGraceTicks}, CornerPred={_config.CornerPrediction}, TargetPred={_config.TargetPrediction}, SmokeOcc={_config.SmokeOcclusion}, CombatRev={_config.CombatReveal}";
+		return $"AntiWallHack: Enabled={_config.Enabled}, ShadowMode={_config.ShadowMode}, State={hookState}, HiddenPairs={HiddenPairs}, DeathsByHiddenAttacker={_tracker.DeathsByHiddenAttacker}/{_tracker.Deaths}, SpottedReveals={_tracker.SpottedReveals}, Withheld={WithheldEntitiesThisTick}, DontTx={_dontTransmitCVar?.ValueAsString ?? "N/A"}, Traces={TracesThisTick}, Skips={BudgetSkipsThisTick}, Smokes={_smokeTracker.ActiveSmokeCount}, GraceTicks={_config.VisibleGraceTicks}, CornerPred={_config.CornerPrediction}, TargetPred={_config.TargetPrediction}, SmokeOcc={_config.SmokeOcclusion}, CombatRev={_config.CombatReveal}";
 	}
 
 	public void Dispose()
@@ -274,6 +399,7 @@ internal sealed class AntiWallHackDetector : IDisposable
 		if (_disposed) return;
 		_disposed = true;
 
+		RemoveMessageHooks();
 		_hook?.Dispose();
 		_tracker.Reset();
 		RestoreTransmitCVar();

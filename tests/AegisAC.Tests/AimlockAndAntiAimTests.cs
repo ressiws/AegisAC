@@ -184,10 +184,8 @@ public class AimlockAndAntiAimTests
     public void AntiAim_UntrustedOutOfBoundsAndNaNAngles_RateLimitedByCooldownLatch()
     {
         var alerts = new List<(string Mode, string Details)>();
-        var config = new AimbotConfig { Enabled = true, EnableAntiAim = true };
+        var config = new AntiAimConfig { Enabled = true };
         var antiAim = new AntiAimDetector(
-            null,
-            null,
             config,
             null,
             (_, mode, details, _) => alerts.Add((mode, details)));
@@ -224,8 +222,6 @@ public class AimlockAndAntiAimTests
         var alerts = new List<(string Mode, string Details)>();
         var config = new ExploitsConfig { Enabled = true };
         var exploits = new ExploitsDetector(
-            null,
-            null,
             config,
             null,
             (_, mode, details, _) => alerts.Add((mode, details)));
@@ -279,15 +275,11 @@ public class AimlockAndAntiAimTests
         var dllConfig = new DllInjectionConfig { Enabled = true };
 
         var exploits = new ExploitsDetector(
-            null,
-            null,
             expConfig,
             null,
             (_, mode, details, _) => alerts.Add((mode, details)));
 
         var movement = new MovementDetector(
-            null,
-            null,
             movConfig,
             null,
             (_, mode, details, _) => alerts.Add((mode, details)));
@@ -323,8 +315,8 @@ public class AimlockAndAntiAimTests
         for (int hop = 0; hop < 10; hop++)
         {
             for (int air = 0; air < 5; air++)
-                movement.RecordBhopStep(3, null, "Bhopper", isAirborne: true);
-            movement.RecordBhopStep(3, null, "Bhopper", isAirborne: false, jumpedOnLandingTick: true);
+                movement.RecordBhopStep(3, null, isAirborne: true);
+            movement.RecordBhopStep(3, null, isAirborne: false, jumpedOnLandingTick: true);
         }
         Assert.Contains(alerts, a => a.Mode == "Bhop");
 
@@ -342,19 +334,17 @@ public class AimlockAndAntiAimTests
         Assert.Equal(105, DllInjectionDetector.BlacklistedClientEvents.Length);
         var dllInjection = new DllInjectionDetector(
             null,
-            null,
             dllConfig,
             (_, mode, details, _) => alerts.Add((mode, details)));
 
         alerts.Clear();
-        bool cleanScan = dllInjection.ScanClientEventSubscriptions(5, null, "CleanPlayer", (_, _) => false);
+        bool cleanScan = dllInjection.ScanClientEventSubscriptions(5, null, (_, _) => false);
         Assert.False(cleanScan);
         Assert.Empty(alerts);
 
         bool injectedScan = dllInjection.ScanClientEventSubscriptions(
             5,
             null,
-            "InjectedPlayer",
             (_, ev) => ev is "bullet_damage" or "bullet_flight_resolution");
         Assert.True(injectedScan);
         Assert.Contains(alerts, a => a.Mode == "DLL Injection" && a.Details.Contains("bullet_damage"));
@@ -373,8 +363,6 @@ public class AimlockAndAntiAimTests
 
         bool svAutoBhopActive = true;
         var movement = new MovementDetector(
-            null,
-            null,
             movConfig,
             null,
             (_, mode, details, _) => alerts.Add((mode, details)),
@@ -384,8 +372,8 @@ public class AimlockAndAntiAimTests
         for (int hop = 0; hop < 20; hop++)
         {
             for (int air = 0; air < 5; air++)
-                movement.RecordBhopStep(1, null, "AutoBhopper", isAirborne: true);
-            movement.RecordBhopStep(1, null, "AutoBhopper", isAirborne: false, jumpedOnLandingTick: true);
+                movement.RecordBhopStep(1, null, isAirborne: true);
+            movement.RecordBhopStep(1, null, isAirborne: false, jumpedOnLandingTick: true);
         }
         Assert.Empty(alerts);
 
@@ -394,8 +382,8 @@ public class AimlockAndAntiAimTests
         for (int hop = 0; hop < 5; hop++)
         {
             for (int air = 0; air < 5; air++)
-                movement.RecordBhopStep(1, null, "AutoBhopper", isAirborne: true);
-            movement.RecordBhopStep(1, null, "AutoBhopper", isAirborne: false, jumpedOnLandingTick: true);
+                movement.RecordBhopStep(1, null, isAirborne: true);
+            movement.RecordBhopStep(1, null, isAirborne: false, jumpedOnLandingTick: true);
         }
         Assert.Single(alerts);
         Assert.Contains("Bhop", alerts[0].Mode);
@@ -406,7 +394,6 @@ public class AimlockAndAntiAimTests
     {
         var alerts = new List<(string Mode, string Reason)>();
         var movement = new MovementDetector(
-            null, null,
             new MovementConfig { Enabled = true, EnableBhopCheck = true, BhopStreakThreshold = 5 },
             null,
             (p, mode, reason, pun) => alerts.Add((mode, reason)),
@@ -415,10 +402,10 @@ public class AimlockAndAntiAimTests
         // Player does ONE jump and holds spacebar continuously for 30 ticks while in the air
         for (int air = 0; air < 30; air++)
         {
-            movement.RecordBhopStep(5, null, "LegitPlayer", isAirborne: true, jumpedOnLandingTick: true);
+            movement.RecordBhopStep(5, null, isAirborne: true, jumpedOnLandingTick: true);
         }
         // Player lands without jumping on the landing tick
-        movement.RecordBhopStep(5, null, "LegitPlayer", isAirborne: false, jumpedOnLandingTick: false);
+        movement.RecordBhopStep(5, null, isAirborne: false, jumpedOnLandingTick: false);
 
         Assert.Empty(alerts);
     }
@@ -428,7 +415,6 @@ public class AimlockAndAntiAimTests
     {
         var alerts = new List<(string Mode, string Reason)>();
         var movement = new MovementDetector(
-            null, null,
             new MovementConfig { Enabled = true, EnableBhopCheck = true, BhopStreakThreshold = 5 },
             null,
             (p, mode, reason, pun) => alerts.Add((mode, reason)),
@@ -438,22 +424,22 @@ public class AimlockAndAntiAimTests
         for (int hop = 0; hop < 3; hop++)
         {
             for (int air = 0; air < 5; air++)
-                movement.RecordBhopStep(1, null, "Runner", isAirborne: true);
-            movement.RecordBhopStep(1, null, "Runner", isAirborne: false, jumpedOnLandingTick: true);
+                movement.RecordBhopStep(1, null, isAirborne: true);
+            movement.RecordBhopStep(1, null, isAirborne: false, jumpedOnLandingTick: true);
         }
 
         // Now player walks/runs on the ground for 10 ticks without jumping
         for (int ground = 0; ground < 10; ground++)
         {
-            movement.RecordBhopStep(1, null, "Runner", isAirborne: false, jumpedOnLandingTick: false);
+            movement.RecordBhopStep(1, null, isAirborne: false, jumpedOnLandingTick: false);
         }
 
         // Player does another 3 consecutive hops (total 6, but split by ground walking!)
         for (int hop = 0; hop < 3; hop++)
         {
             for (int air = 0; air < 5; air++)
-                movement.RecordBhopStep(1, null, "Runner", isAirborne: true);
-            movement.RecordBhopStep(1, null, "Runner", isAirborne: false, jumpedOnLandingTick: true);
+                movement.RecordBhopStep(1, null, isAirborne: true);
+            movement.RecordBhopStep(1, null, isAirborne: false, jumpedOnLandingTick: true);
         }
 
         // Must NOT trigger bhop alert because the streak was broken by walking on the ground!
@@ -464,10 +450,8 @@ public class AimlockAndAntiAimTests
     public void AntiAim_ContinuousSpinbotAndYawJitter_DetectedWhileCombatFlicksIgnored()
     {
         var alerts = new List<(string Mode, string Details)>();
-        var config = new AimbotConfig { Enabled = true, EnableAntiAim = true };
+        var config = new AntiAimConfig { Enabled = true };
         var antiAim = new AntiAimDetector(
-            null,
-            null,
             config,
             null,
             (_, mode, details, _) => alerts.Add((mode, details)));
@@ -616,9 +600,9 @@ public class AimlockAndAntiAimTests
             (_, _, _, _) => true,
             net);
 
-        var antiAim = new AntiAimDetector(null, null, new AntiAimConfig { Enabled = true }, net);
-        var movement = new MovementDetector(null, null, new MovementConfig { Enabled = true }, net);
-        var exploits = new ExploitsDetector(null, null, new ExploitsConfig { Enabled = true }, net);
+        var antiAim = new AntiAimDetector(new AntiAimConfig { Enabled = true }, net);
+        var movement = new MovementDetector(new MovementConfig { Enabled = true }, net);
+        var exploits = new ExploitsDetector(new ExploitsConfig { Enabled = true }, net);
 
         // Simulate 64 ticks (1.0 full second) of 64 active players (4,096 player-ticks)
         var sw = Stopwatch.StartNew();
@@ -673,7 +657,6 @@ public class AimlockAndAntiAimTests
 
         var detector = new CVarScannerDetector(
             null,
-            null,
             config,
             (player, detection, details, _) => alerts.Add((detection, details)),
             () => serverSvCheats);
@@ -689,13 +672,13 @@ public class AimlockAndAntiAimTests
         state.ConVars["cl_lagcompensation"] = "1";
         state.ConVars["cl_predict"] = "1";
 
-        bool cleanResult = detector.ScanPlayerCVars(1, player, "CleanUser", cvar => player.GetClientConvarValue(cvar));
+        bool cleanResult = detector.ScanPlayerCVars(1, player, cvar => player.GetClientConvarValue(cvar));
         Assert.False(cleanResult);
         Assert.Empty(alerts);
 
         // 2. Client tampering: wireframe wallhack (r_drawothermodels = 2)
         state.ConVars["r_drawothermodels"] = "2";
-        bool rOtherResult = detector.ScanPlayerCVars(1, player, "Wallhacker", cvar => player.GetClientConvarValue(cvar));
+        bool rOtherResult = detector.ScanPlayerCVars(1, player, cvar => player.GetClientConvarValue(cvar));
         Assert.True(rOtherResult);
         Assert.Single(alerts);
         Assert.Equal("Forbidden CVar", alerts[0].Detection);
@@ -703,7 +686,7 @@ public class AimlockAndAntiAimTests
         alerts.Clear();
 
         // 2b. Repeated scan during same session must be suppressed (zero log spam in shadow mode)
-        bool repeatSuppressed = detector.ScanPlayerCVars(1, player, "Wallhacker", cvar => player.GetClientConvarValue(cvar));
+        bool repeatSuppressed = detector.ScanPlayerCVars(1, player, cvar => player.GetClientConvarValue(cvar));
         Assert.False(repeatSuppressed);
         Assert.Empty(alerts);
 
@@ -711,7 +694,7 @@ public class AimlockAndAntiAimTests
         detector.ResetPlayer(1);
         state.ConVars["r_drawothermodels"] = "1";
         state.ConVars["host_timescale"] = "2.0";
-        bool speedResult = detector.ScanPlayerCVars(1, player, "Speedhacker", cvar => player.GetClientConvarValue(cvar));
+        bool speedResult = detector.ScanPlayerCVars(1, player, cvar => player.GetClientConvarValue(cvar));
         Assert.True(speedResult);
         Assert.Single(alerts);
         Assert.Contains("host_timescale=\"2.0\"", alerts[0].Details);
@@ -722,7 +705,7 @@ public class AimlockAndAntiAimTests
         state.ConVars["host_timescale"] = "2.0";
         state.ConVars["r_drawothermodels"] = "2";
         state.ConVars["mat_wireframe"] = "1";
-        bool cheatBypassResult = detector.ScanPlayerCVars(1, player, "AdminTestingCheats", cvar => player.GetClientConvarValue(cvar));
+        bool cheatBypassResult = detector.ScanPlayerCVars(1, player, cvar => player.GetClientConvarValue(cvar));
         Assert.False(cheatBypassResult);
         Assert.Empty(alerts);
     }
@@ -738,8 +721,6 @@ public class AimlockAndAntiAimTests
         };
 
         var movement = new MovementDetector(
-            null,
-            null,
             config,
             null,
             (_, mode, details, _) => alerts.Add((mode, details)));
@@ -767,7 +748,7 @@ public class AimlockAndAntiAimTests
             yaw -= 150f * dt;
             movement.PushAngleSample(1, cmd, new QAngle(0f, yaw, 0f)); cmd++;
 
-            movement.EvaluateStrafeOptimization(1, null, "StrafeBot");
+            movement.EvaluateStrafeOptimization(1, null);
         }
 
         Assert.NotEmpty(alerts);
@@ -781,8 +762,6 @@ public class AimlockAndAntiAimTests
         var config = new AntiAimConfig { Enabled = true, EnableUntrustedCheck = true };
 
         var antiAim = new AntiAimDetector(
-            null,
-            null,
             config,
             null,
             (_, mode, details, _) => alerts.Add((mode, details)));
@@ -801,25 +780,24 @@ public class AimlockAndAntiAimTests
 
         var detector = new DllInjectionDetector(
             null,
-            null,
             config,
             (_, mode, details, _) => alerts.Add((mode, details)));
 
         var (player, _) = TestPlayerFactory.CreatePlayer(1);
 
         // Client listening to blacklisted event "hostname_changed"
-        bool firstScan = detector.ScanClientEventSubscriptions(1, player, "Cheater", (slot, ev) => ev == "hostname_changed");
+        bool firstScan = detector.ScanClientEventSubscriptions(1, player, (slot, ev) => ev == "hostname_changed");
         Assert.True(firstScan);
         Assert.Single(alerts);
 
         // Second scan during same session must be suppressed
-        bool secondScan = detector.ScanClientEventSubscriptions(1, player, "Cheater", (slot, ev) => ev == "hostname_changed");
+        bool secondScan = detector.ScanClientEventSubscriptions(1, player, (slot, ev) => ev == "hostname_changed");
         Assert.False(secondScan);
         Assert.Single(alerts);
 
         // After reconnect / reset, scanner flags again
         detector.ResetPlayer(1);
-        bool reconnectScan = detector.ScanClientEventSubscriptions(1, player, "Cheater", (slot, ev) => ev == "hostname_changed");
+        bool reconnectScan = detector.ScanClientEventSubscriptions(1, player, (slot, ev) => ev == "hostname_changed");
         Assert.True(reconnectScan);
         Assert.Equal(2, alerts.Count);
     }
@@ -950,5 +928,37 @@ public class AimlockAndAntiAimTests
                 System.IO.Directory.Delete(tempDir, true);
             }
         }
+    }
+
+    [Theory]
+    [InlineData(50f, true)]   // script: +50 u/s per hop from a 280 launch
+    [InlineData(20f, false)]  // hand: +20 u/s per hop, the honest corpus tops out at +21
+    public void Movement_AirGainOverChainedHops_FlagsOnlyScriptedGain(float gainPerHop, bool expected)
+    {
+        var alerts = new List<string>();
+        var movement = new MovementDetector(
+            new MovementConfig { Enabled = true },
+            null,
+            (p, mode, reason, pun) => alerts.Add(mode),
+            () => false);
+
+        int tick = 100;
+        for (int g = 0; g < 10; g++)
+            movement.RecordAirGainSample(3, null, tick++, onGround: true, new Vector(280f, 0f, 0f), 0f);
+
+        for (int hop = 0; hop < 6; hop++)
+        {
+            // 40 airborne ticks, launch at 280 u/s rising linearly by gainPerHop, then one ground tick
+            for (int a = 0; a < 40; a++)
+            {
+                float speed = 280f + gainPerHop * a / 39f;
+                float vz = a == 0 ? 300f : 300f - 15f * a;
+                float z = a * (40 - a) * 0.08f;
+                movement.RecordAirGainSample(3, null, tick++, onGround: false, new Vector(speed, 0f, vz), z);
+            }
+            movement.RecordAirGainSample(3, null, tick++, onGround: true, new Vector(280f, 0f, 0f), 0f);
+        }
+
+        Assert.Equal(expected, alerts.Contains("BhopAirGain"));
     }
 }

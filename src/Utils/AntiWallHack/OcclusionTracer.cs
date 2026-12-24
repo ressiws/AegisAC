@@ -34,6 +34,17 @@ internal sealed class OcclusionTracer
 	private readonly bool[] _samplesReady = new bool[64];
 	private readonly int[,] _preferredSample = new int[64, 64];
 
+	// Last full "hidden" verdict per pair and tick parity (the standing shoulder alternates sides by parity).
+	private struct HiddenEntry
+	{
+		public int Tick;
+		public Vector ViewerEye, TargetEye, TargetOrigin;
+		public float ViewerYaw, TargetYaw;
+	}
+	private readonly HiddenEntry[] _hiddenCache = new HiddenEntry[64 * 64 * 2];
+	private const int HiddenCacheTicks = 8;
+	public int CachedThisTick { get; private set; }
+
 	private readonly TraceParams _traceParams = new()
 	{
 		InteractWith = MaskTrace.Solid,
@@ -51,14 +62,59 @@ internal sealed class OcclusionTracer
 		_smokeTracker = smokeTracker;
 	}
 
-	private static bool IsSolidOccluder(CEntityInstance entity) =>
-		entity.IsValid && entity is not CCSPlayerPawn && entity is not CCSPlayerController && entity is not CEconEntity && entity.DesignerName != "player";
+	// Doors move and breakables (windows, vents) open, so the client often sees through them while the server's copy
+	// blocks: they never hide anyone.
+	private static bool IsSolidOccluder(CEntityInstance entity)
+	{
+		if (!entity.IsValid || entity is CCSPlayerPawn || entity is CCSPlayerController || entity is CEconEntity)
+		{
+			return false;
+		}
+
+		string name = entity.DesignerName;
+		return name != "player" && !name.Contains("door", StringComparison.Ordinal) && !name.Contains("breakable", StringComparison.Ordinal);
+	}
+
+	// Surfaces players see through although they stop movement: glass, fences, grates, foliage, cloth...
+	private static readonly string[] SeeThroughSurfaces =
+		["glass", "chainlink", "grate", "fence", "foliage", "tree", "water", "puddle", "window", "cloth", "basket", "mesh", "netting", "wire", "screen", "vent"];
+	private readonly Dictionary<uint, bool> _seeThroughByHash = new();
+	private static readonly int[] ShoulderPoints = [0, 1, 10, 11];
+
+	private bool IsSeeThrough(in TraceResult hit)
+	{
+		if (hit.SurfaceProperties is not { } surface)
+		{
+			return false;
+		}
+
+		if (!_seeThroughByHash.TryGetValue(surface.NameHash, out bool seeThrough))
+		{
+			string name = (surface.Name ?? "").ToLowerInvariant();
+			seeThrough = Array.Exists(SeeThroughSurfaces, name.Contains);
+			_seeThroughByHash[surface.NameHash] = seeThrough;
+		}
+		return seeThrough;
+	}
 
 	public void UpdateConfig(AntiWallHackConfig config) => _config = config;
+
+	// A loop, not LINQ Any: the lambda captured the hit entity and allocated on every blocked trace.
+	private bool IsIgnored(nint address)
+	{
+		var ignored = _traceParams.EntitiesToIgnore;
+		for (int i = 0; i < ignored.Count; i++)
+		{
+			if (ignored[i].Address == address)
+				return true;
+		}
+		return false;
+	}
 
 	public void Reset()
 	{
 		Array.Clear(_preferredSample);
+		Array.Clear(_hiddenCache);
 		BeginTick();
 	}
 
@@ -67,6 +123,7 @@ internal sealed class OcclusionTracer
 		Array.Clear(_samplesReady);
 		TracesThisTick = 0;
 		BudgetSkipsThisTick = 0;
+		CachedThisTick = 0;
 	}
 
 	public OcclusionResult CheckVisibility(
@@ -84,6 +141,18 @@ internal sealed class OcclusionTracer
 		}
 
 		var points = _samplePoints[targetSlot];
+
+		// Static geometry, nobody moved or turned: a pair that was hidden stays hidden. Every pair is still traced in
+		// full every HiddenCacheTicks per shoulder side. Hidden pairs were most of the cost (~80 us each per tick).
+		int tick = _core.Engine.GlobalVars.TickCount;
+		ref var cached = ref _hiddenCache[(((viewerSlot << 6) | targetSlot) << 1) | (tick & 1)];
+		if (tick - cached.Tick is > 0 and <= HiddenCacheTicks
+			&& Near(cached.ViewerEye, viewer.Eye) && Near(cached.TargetEye, target.Eye) && Near(cached.TargetOrigin, target.Origin)
+			&& MathF.Abs(cached.ViewerYaw - viewer.Angles.Yaw) < 2f && MathF.Abs(cached.TargetYaw - target.Angles.Yaw) < 2f)
+		{
+			CachedThisTick++;
+			return OcclusionResult.Hidden;
+		}
 
 		// Distance & FOV Back-Angle Culling optimization
 		if (_config.EnableCulling)
@@ -123,6 +192,7 @@ internal sealed class OcclusionTracer
 
 		// Compute viewer corner-peek lead if enabled
 		Vector eyeLead = new();
+		bool shoulder = false;
 		if (_config.CornerPrediction && TracesThisTick < maxTracesPerTick)
 		{
 			Vector3 vel3 = new(viewer.Velocity.X, viewer.Velocity.Y, viewer.Velocity.Z);
@@ -132,12 +202,20 @@ internal sealed class OcclusionTracer
 				float pingSec = Math.Clamp(ctrl.Ping / 1000.0f, 0f, 0.20f);
 				seconds += pingSec;
 			}
-			float maxLeadDist = 32.0f;
-			if (_config.PingAdaptivePrediction && viewer.Player?.Controller is { } pCtrl)
-			{
-				maxLeadDist = Math.Clamp(32.0f + 0.15f * Math.Max(0f, pCtrl.Ping), 32.0f, 56.0f);
-			}
+			// How far a running player (250 u/s) gets in the horizon. The old caps (32-56 u, 0.20 s) cut the lead short
+			// from ~50 ms of ping, so the peeker reached the corner before the enemy was sent.
+			float maxLeadDist = Math.Clamp(250.0f * seconds, 32.0f, 96.0f);
 			Vector3 lead3 = CornerPredictor.CalculateLead(vel3, viewer.Angles.Yaw, viewer.Buttons, seconds, maxLeadDist);
+			if (lead3.LengthSquared() < 1f)
+			{
+				// Standing still: a strafe-peek reaches the server only after the viewer's ping, when his screen is
+				// already past the corner. Test from one shoulder per tick (left, right, left...), wider with ping.
+				float pingMs = Math.Clamp(viewer.Player?.Controller?.Ping ?? 0f, 0f, 100f);
+				float side = (tick & 1) == 0 ? 1f : -1f;
+				float yawRad = viewer.Angles.Yaw * (MathF.PI / 180.0f);
+				lead3 = new Vector3(MathF.Sin(yawRad), -MathF.Cos(yawRad), 0f) * (side * (24f + 0.32f * pingMs));
+				shoulder = true;
+			}
 			if (lead3.Length() > 0.05f)
 			{
 				_traceParams.EntitiesToIgnore.Clear();
@@ -163,7 +241,10 @@ internal sealed class OcclusionTracer
 		_traceParams.OwnersToIgnore.Add(viewer.Pawn);
 		_traceParams.OwnersToIgnore.Add(target.Pawn);
 
-		int sampleCount = (eyeLead.X * eyeLead.X + eyeLead.Y * eyeLead.Y + eyeLead.Z * eyeLead.Z) > 1.0f ? 24 : 12;
+		// The shoulder only aims at the 4 middle points (eye, torso, barrel, hip): against all 12 it doubled the cost
+		// of every hidden pair with a standing viewer (bot test: 1.5 -> 2.8 ms per tick with 10 players).
+		bool hasLead = (eyeLead.X * eyeLead.X + eyeLead.Y * eyeLead.Y + eyeLead.Z * eyeLead.Z) > 1.0f;
+		int sampleCount = !hasLead ? 12 : shoulder ? 12 + ShoulderPoints.Length : 24;
 		int preferred = _preferredSample[viewerSlot, targetSlot];
 		if (preferred >= sampleCount)
 		{
@@ -183,7 +264,7 @@ internal sealed class OcclusionTracer
 			}
 
 			Vector rayStart = viewer.Eye + (useLead ? eyeLead : new Vector());
-			Vector rayEnd = points[sampleIndex % 12];
+			Vector rayEnd = points[useLead && shoulder ? ShoulderPoints[sampleIndex - 12] : sampleIndex % 12];
 
 			if (!float.IsFinite(rayStart.X) || !float.IsFinite(rayEnd.X))
 			{
@@ -214,6 +295,24 @@ internal sealed class OcclusionTracer
 				return OcclusionResult.Unknown;
 			}
 
+			// Through glass, fences and the like: carry on just past the surface (twice at most).
+			for (int pass = 0; pass < 2 && hit.Fraction < 0.99f && IsSeeThrough(hit) && TracesThisTick < maxTracesPerTick; pass++)
+			{
+				Vector dir = rayEnd - rayStart;
+				float len = MathF.Sqrt(dir.X * dir.X + dir.Y * dir.Y + dir.Z * dir.Z);
+				Vector from = hit.EndPos + dir * (2f / MathF.Max(len, 1f));
+				TracesThisTick++;
+				hit = _core.Trace.TraceShapeLine(from, rayEnd, _traceParams);
+				if (hit.StartInSolid)
+				{
+					break;
+				}
+			}
+			if (hit.StartInSolid)
+			{
+				continue;
+			}
+
 			// If clear ray reached target without obstruction (fraction close to 1.0)
 			if (float.IsFinite(hit.Fraction) && hit.Fraction >= 0.99f && hit.Fraction <= 1.0f)
 			{
@@ -222,14 +321,26 @@ internal sealed class OcclusionTracer
 			}
 
 			// If ray hit an entity that should be ignored, mark as uncertain
-			if (hit.Entity is { } hitEntity && (!IsSolidOccluder(hitEntity) || _traceParams.EntitiesToIgnore.Any(i => i.Address == hitEntity.Address)))
+			if (hit.Entity is { } hitEntity && (!IsSolidOccluder(hitEntity) || IsIgnored(hitEntity.Address)))
 			{
 				return OcclusionResult.Unknown;
 			}
 		}
 
+		cached = new HiddenEntry
+		{
+			Tick = tick,
+			ViewerEye = viewer.Eye,
+			TargetEye = target.Eye,
+			TargetOrigin = target.Origin,
+			ViewerYaw = viewer.Angles.Yaw,
+			TargetYaw = target.Angles.Yaw
+		};
 		return OcclusionResult.Hidden;
 	}
+
+	private static bool Near(Vector a, Vector b) =>
+		MathF.Abs(a.X - b.X) < 0.5f && MathF.Abs(a.Y - b.Y) < 0.5f && MathF.Abs(a.Z - b.Z) < 0.5f;
 
 	private void BuildTargetSamples(int slot, PlayerSnapshot target, float observerPing = 0f)
 	{
